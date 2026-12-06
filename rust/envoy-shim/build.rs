@@ -11,9 +11,8 @@ use std::path::PathBuf;
 mod build_version;
 
 fn main() {
-    embed_windows_icon();
-
     let version = build_version::reported(env!("CARGO_PKG_VERSION"));
+    embed_windows_icon(&version);
     println!("cargo:rustc-env=ENVOY_SHIM_VERSION={version}");
     println!("cargo:rustc-env=ENVOY_SHIM_TARGET={}", target_label());
     println!("cargo:rerun-if-changed=../../.git/HEAD");
@@ -34,7 +33,7 @@ fn target_label() -> String {
 }
 
 #[cfg(windows)]
-fn embed_windows_icon() {
+fn embed_windows_icon(version: &str) {
     let icon_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/icons/envoy.ico");
     println!("cargo:rerun-if-changed={}", icon_path.display());
@@ -43,9 +42,16 @@ fn embed_windows_icon() {
     let mut windows_resource = winres::WindowsResource::new();
     windows_resource.set_icon(&icon_path);
     windows_resource
+        .set("FileDescription", "Envoy launcher")
+        .set("ProductName", "Envoy")
+        .set("OriginalFilename", "envoy.exe")
+        .set("FileVersion", version)
+        .set("ProductVersion", version)
+        .set("Comments", "Licensed under GPL-3.0-or-later");
+    windows_resource
         .compile()
         .expect("failed to embed the Windows executable icon");
 }
 
 #[cfg(not(windows))]
-fn embed_windows_icon() {}
+fn embed_windows_icon(_version: &str) {}

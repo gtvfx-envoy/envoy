@@ -70,6 +70,7 @@ failures are one line starting `envoy:` and use exit codes `64`, `69`, `70` and
 | `the redirect file has no 'default' version, and 'bob' has no assignment` (78) | Users who are not listed need a `default` version; add one |
 | `the redirect file uses schema 2, but this envoy understands up to schema 1` | The file is newer than this launcher. Update the launcher: `envoy --envoy-shim-update`, or run the installer again. Until then it uses its saved copy of the file |
 | `envoy: could not cache envoy v0.8.0 (...); running it from ...` | The local copy failed (disk full, directory not writable). It still ran, from the share. Fix the cache directory (see above) |
+| `Windows reported that antivirus software blocked this file` (70) | Check Protection history and ask an administrator to investigate the detection. Verify the file before restoring it; see [If Microsoft Defender blocks envoy](team-administration.md#if-microsoft-defender-blocks-envoy) |
 | The wrong version runs | `--envoy-shim-resolve` says which version and why. Check for `ENVOY_VERSION`, and for `ENVOY_BIN_LOCK`: a program that envoy started stays on the version that started it |
 | An old `envoy` runs instead of the launcher | An older install comes first on `PATH`. `Get-Command envoy -All` (PowerShell) or `which -a envoy` shows the order |
 | The launcher did not update after `current.json` changed | Installed launchers look once a day. `envoy --envoy-shim-update` looks now. A launcher run from a checkout, or installed machine-wide, never updates itself, and `ENVOY_SHIM_UPDATE=off` stops it |
