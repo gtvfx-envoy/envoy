@@ -141,7 +141,7 @@ The launcher's own failures use exit codes that envoy does not normally return, 
 |---|---|
 | `64` | A launcher option was used wrongly |
 | `69` | The pinned version is not cached and could not be found on any source |
-| `70` | Something went wrong that should not have; please report it |
+| `70` | The app could not start or another internal error occurred; Windows antivirus blocks are explained in [troubleshooting](troubleshooting.md#the-launcher-will-not-start-envoy) |
 | `78` | The redirect file could not be found or used, and there is no saved copy |
 
 See [Troubleshooting](troubleshooting.md#the-launcher-will-not-start-envoy) for what to do about each.

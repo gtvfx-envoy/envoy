@@ -136,6 +136,40 @@ A team that needs its own pins sets `ENVOY_TEAM=<team>` on its machines. A team 
 
 Install the launcher for everyone with `install-envoy.ps1 -Scope Machine` from an elevated prompt. It is installed in `%ProgramFiles%\envoy\bin` and put at the front of the machine `PATH`; only administrators can write there, and the installer refuses a folder that anyone else could change (anything ordinary users could put in a folder on the machine `PATH` would run for administrators). All users of the machine then share one launcher, and each keeps their own cache of envoy versions and bundles under their own `~/.envoy`. A machine-wide launcher does not update itself; run the installer again to update it.
 
+## If Microsoft Defender blocks envoy
+
+Investigate the detection before treating it as a false positive. Check
+**Windows Security > Virus & threat protection > Protection history** for the
+file and detection name. Compare the file's SHA-256 with the published release
+checksums when possible; the launcher and app are different executables even
+though both are named `envoy.exe`. A quarantined file may need to be restored
+from Protection history after it has been verified; administrator rights may
+be needed. A maintainer can [submit an incorrectly detected file to Microsoft](maintainers/release-troubleshooting.md#microsoft-defender-flags-a-release-executable).
+
+Every antivirus exclusion reduces protection. Do not add one in advance or
+turn off antivirus protection. If a verified false positive persists, an
+administrator can consider a narrowly scoped **file or folder path exclusion**
+under the organization's security policy and remove it when no longer needed.
+A process exclusion covers files opened by a process, not the executable
+itself. A folder exclusion covers its contents, not only envoy; prefer a
+specific file where practical.
+
+Use the actual affected path. For a profile under `C:\Users`, the default
+launcher is under `C:\Users\<user>\.envoy\bin` and the default cache under
+`C:\Users\<user>\.envoy\cache`; `ENVOY_CACHE_ROOT` can move the cache. A
+machine-wide launcher is under `%ProgramFiles%\envoy\bin`. Do not use
+`%USERPROFILE%` in a Defender exclusion expecting it to refer to each user:
+Defender resolves environment variables as the system service. An explicit
+profile path is safer; if an administrator deliberately needs every profile
+under `C:\Users`, `C:\Users\*\.envoy` is broader and profiles elsewhere need
+separate paths. Use the actual network path rather than a mapped drive.
+
+Administrators can configure exclusions through Intune or Group Policy, or
+locally through Windows Security under **Virus & threat protection > Manage
+settings > Exclusions**. Managed policy may restrict local changes. See
+Microsoft's [exclusions overview](https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-exclusions-overview)
+for the security tradeoffs and configuration details.
+
 ## Long paths on Windows
 
 Windows ships with a limit of 260 characters on a path, and many programs still stop there. The local cache keeps to 250 (its own folders count too). A bundle with deeper folders than that does not fit, so it runs from the share instead of the cache, with a warning the first time. Envoy itself can copy and read such folders either way; the limit exists for the programs a bundle starts from the cache.

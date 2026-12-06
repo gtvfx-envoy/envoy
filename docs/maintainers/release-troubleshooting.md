@@ -127,6 +127,31 @@ gh workflow run "Envoy Release Impact" --repo gtvfx-envoy/envoy_utils -f envoy_v
 gh workflow run "Envoy Release Impact" --repo gtvfx-envoy/despatch -f envoy_version=X.Y.Z
 ```
 
+## Microsoft Defender flags a release executable
+
+Investigate the detection before treating it as a false positive. If a
+released executable is incorrectly detected, submit the affected file to
+Microsoft for analysis:
+
+1. In Windows Security, open **Virus & threat protection > Protection history**
+   and record the detection name and the affected file.
+2. Obtain the exact executable that was flagged. The Windows app and launcher
+   archives each contain a different `envoy.exe`; submit the flagged file, not
+   the whole archive. Compare its SHA-256 hash if needed to identify the build.
+3. Sign in to the [Microsoft submission portal](https://www.microsoft.com/wdsi/filesubmission)
+   as a software developer. Choose the affected Microsoft security product and
+   **Incorrectly detected as malware/malicious**. Supply the detection name,
+   version, and relevant context, then upload the file.
+4. Follow the result in [submission history](https://www.microsoft.com/wdsi/submissionhistory).
+   If you disagree with the final determination, use the developer contact
+   form provided with the result.
+
+Submission is not a routine release requirement: Microsoft does not accept
+requests for a known list or false-positive prevention program. Signing in to
+submit a file is separate from code signing and does not require a signing
+certificate. See Microsoft's [software developer FAQ](https://learn.microsoft.com/en-us/defender-xdr/developer-faq)
+and [submission guide](https://learn.microsoft.com/en-us/defender-xdr/submission-guide).
+
 ## Runs that never start (`startup_failure`)
 
 A run that ends in `startup_failure` was rejected by GitHub before any job

@@ -27,6 +27,9 @@ serde_json = "1"
 [target.'cfg(not(unix))'.dependencies]
 ctrlc = "3"
 
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1.12"
 
