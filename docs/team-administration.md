@@ -140,9 +140,10 @@ Install the launcher for everyone with `install-envoy.ps1 -Scope Machine` from a
 
 Investigate the detection before treating it as a false positive. Check
 **Windows Security > Virus & threat protection > Protection history** for the
-file and detection name. Compare the file's SHA-256 with the published release
-checksums when possible; the launcher and app are different executables even
-though both are named `envoy.exe`. A quarantined file may need to be restored
+file and detection name. Verify the release archive against its published
+checksum, then compare the affected file's SHA-256 with the executable extracted
+from that archive when possible. The launcher and app are different executables
+even though both are named `envoy.exe`. A quarantined file may need to be restored
 from Protection history after it has been verified; administrator rights may
 be needed. A maintainer can [submit an incorrectly detected file to Microsoft](maintainers/release-troubleshooting.md#microsoft-defender-flags-a-release-executable).
 
