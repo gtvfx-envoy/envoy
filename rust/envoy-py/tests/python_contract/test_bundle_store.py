@@ -5,6 +5,7 @@ environment is built to *run* a command, exactly as ``envoy COMMAND`` does. Look
 (tracing, diagnosing) reads the bundle where it is and copies nothing.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -73,3 +74,55 @@ def testCachingCanBeSwitchedOffForTheApi(share, tmp_path, monkeypatch):
 
     assert Path(env["SHOWN_ROOT"]).resolve() == (share / "tool" / "1.0.0").resolve()
     assert not (tmp_path / "cache").exists()
+
+
+def testCompiledStackEnvironmentAndDiagnostics(tmp_path, monkeypatch):
+    """The Python API uses compiled metadata without caching a static-only bundle."""
+    bundle = _makePublishedBundle(tmp_path / "share", "tool", "1.0.0")
+    static = tmp_path / "share" / "settings" / "1.0.0"
+    (static / ".envoy").mkdir(parents=True)
+    (static / ".bundle").write_text(
+        json.dumps({"bndlid": "gt:settings", "version": "1.0.0"}), encoding="utf-8"
+    )
+    stack = tmp_path / "studio.estack"
+    source = f"bundles:\n  - path: '{bundle.as_posix()}'\n  - path: '{static.as_posix()}'\n"
+    stack.write_text(source, encoding="utf-8")
+    commands = (bundle / ".envoy" / "commands.json").read_text(encoding="utf-8")
+    environment = (bundle / ".envoy" / "show_env.json").read_text(encoding="utf-8")
+    payload = {
+        "stack_sha256": list(hashlib.sha256(stack.read_bytes()).digest()),
+        "bundles": [
+            {
+                "kind": "published",
+                "bndlid": "gt:tool",
+                "version": "1.0.0",
+                "commands": commands,
+                "json_files": ["commands.json", "show_env.json"],
+                "env_files": {"show_env.json": environment},
+            },
+            {
+                "kind": "published",
+                "bndlid": "gt:settings",
+                "version": "1.0.0",
+                "commands": None,
+                "json_files": ["global_env.json"],
+                "env_files": {"global_env.json": '{"PROJECT":"studio"}'},
+            },
+        ],
+    }
+    data = b"ENVSTK\0\x02" + json.dumps(payload).encode("utf-8")
+    stack.with_suffix(".estackc").write_bytes(data + hashlib.sha256(data).digest())
+    monkeypatch.setenv("ENVOY_STACK", str(stack))
+    monkeypatch.setenv("ENVOY_CACHE", "on")
+    monkeypatch.setenv("ENVOY_CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.setenv("ENVOY_CONFIG_ROOT", str(tmp_path / "config"))
+
+    traced, _ = envoy.traceEnvironment("show", "PROJECT")
+    diagnosed, _ = envoy.diagnoseEnvironment("show")
+    assert traced["PROJECT"] == diagnosed["PROJECT"] == "studio"
+    assert not (tmp_path / "cache").exists()
+
+    env = envoy.getEnvironment("show")
+    assert env["PROJECT"] == "studio"
+    assert (tmp_path / "cache" / "bundles" / "gt" / "tool" / "1.0.0").is_dir()
+    assert not (tmp_path / "cache" / "bundles" / "gt" / "settings" / "1.0.0").exists()

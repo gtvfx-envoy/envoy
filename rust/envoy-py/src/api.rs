@@ -606,7 +606,13 @@ fn trace_environment(
         let env_files = collect_env_files(command, &registry, bundles.as_deref())
             .map_err(envoy_error_to_pyerr)?;
         env_manager
-            .prepare_environment(&env_files, None, Some(var), Some(&mut trace_events))
+            .prepare_environment_from_sources(
+                &env_files,
+                &envoy_core::runtime::compiled_env_contents(bundles.as_deref()),
+                None,
+                Some(var),
+                Some(&mut trace_events),
+            )
             .map_err(envoy_error_to_pyerr)?
     };
 
@@ -652,7 +658,11 @@ fn diagnose_environment(
         let env_files = collect_env_files(command, &registry, bundles.as_deref())
             .map_err(envoy_error_to_pyerr)?;
         env_manager
-            .diagnose_environment(&env_files, None)
+            .diagnose_environment_from_sources(
+                &env_files,
+                &envoy_core::runtime::compiled_env_contents(bundles.as_deref()),
+                None,
+            )
             .map_err(envoy_error_to_pyerr)?
     };
 

@@ -16,6 +16,7 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -111,6 +112,7 @@ pub struct Stack {
     bundle_entries: RefCell<Option<Vec<StackBundleEntry>>>,
     selector: Option<Selector>,
     snapshot: Option<SnapshotInfo>,
+    source_bytes: Option<Vec<u8>>,
 }
 
 /// Why a stack could not be read from where it lives.
@@ -235,14 +237,19 @@ impl Stack {
         let mut unavailable = Vec::new();
         for saved in &snapshot.bundles {
             match offline_bundle(saved, store.as_ref()) {
-                Some(bundle) => entries.push(StackBundleEntry {
-                    bundle,
-                    metadata: saved.metadata.clone(),
-                }),
+                Some(bundle) => {
+                    if bundle.is_metadata_only() {
+                        unavailable.push(saved.label());
+                    }
+                    entries.push(StackBundleEntry {
+                        bundle,
+                        metadata: saved.metadata.clone(),
+                    });
+                }
                 None => unavailable.push(saved.label()),
             }
         }
-        if entries.is_empty() {
+        if entries.iter().all(|entry| entry.bundle.is_metadata_only()) {
             return Err(EnvoyError::Validation(format!(
                 "Stack {raw:?} is not available: {reason}, and none of its bundles are cached on \
 this machine ({})",
@@ -268,6 +275,7 @@ this machine ({})",
                 reason,
                 unavailable,
             }),
+            source_bytes: None,
         })
     }
 
@@ -293,6 +301,7 @@ this machine ({})",
             return Ok(false);
         };
         let entries = self.bundle_entries()?;
+        let infos = self.bundle_infos()?;
         let saved = stack_snapshot::load(cache_root, selector).map(|(snapshot, _)| snapshot);
 
         let bundles: Vec<SnapshotBundle> = entries
@@ -300,7 +309,7 @@ this machine ({})",
             .enumerate()
             .map(|(index, entry)| {
                 let recorded = saved.as_ref().and_then(|saved| saved.bundles.get(index));
-                snapshot_bundle(entry, recorded)
+                snapshot_bundle(entry, &infos[index], recorded)
             })
             .collect();
         if bundles.iter().all(|bundle| bundle.version.is_none()) {
@@ -488,6 +497,7 @@ this machine ({})",
             bundle_entries: RefCell::new(None),
             selector: None,
             snapshot: None,
+            source_bytes: Some(contents.into_bytes()),
         })
     }
 
@@ -557,18 +567,72 @@ this machine ({})",
 
     /// Return bundle discovery records for command/runtime loading.
     pub fn bundle_infos(&self) -> Result<Vec<BundleInfo>> {
+        let mut infos = self.bundle_infos_live()?;
+        if let Some(compiled) = self.read_compiled(&infos) {
+            for (info, bundle) in infos.iter_mut().zip(compiled.bundles()) {
+                if let crate::compiled_stack::CompiledBundle::Published {
+                    commands,
+                    json_files,
+                    env_files,
+                    ..
+                } = bundle
+                {
+                    let mut contents: HashMap<String, String> = env_files
+                        .iter()
+                        .map(|(name, contents)| (name.clone(), contents.clone()))
+                        .collect();
+                    if let Some(commands) = commands {
+                        contents.insert("commands.json".to_string(), commands.clone());
+                    }
+                    info.set_compiled_metadata(contents, json_files.iter().cloned().collect());
+                }
+            }
+        }
+        Ok(infos)
+    }
+
+    pub(crate) fn bundle_infos_live(&self) -> Result<Vec<BundleInfo>> {
         self.bundles().map(|bundles| {
             bundles
                 .into_iter()
-                .map(|bundle| {
-                    BundleInfo::new(
-                        bundle.path().to_path_buf(),
-                        bundle.name().to_string(),
-                        bundle.namespace().to_string(),
-                    )
-                })
+                .map(|bundle| bundle.refreshed_info())
                 .collect()
         })
+    }
+
+    fn read_compiled(
+        &self,
+        bundles: &[BundleInfo],
+    ) -> Option<crate::compiled_stack::CompiledStack> {
+        let source = self.source_bytes.as_ref()?;
+        let path = self.path.with_extension("estackc");
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), "Cannot read compiled Stack; using source: {error}");
+                return None;
+            }
+        };
+        let mut bytes = Vec::new();
+        if let Err(error) = file
+            .take((crate::compiled_stack::MAX_SIDECAR_SIZE + 1) as u64)
+            .read_to_end(&mut bytes)
+        {
+            tracing::warn!(path = %path.display(), "Cannot read compiled Stack; using source: {error}");
+            return None;
+        }
+        match crate::compiled_stack::decode(&bytes, source).and_then(|decoded| {
+            decoded
+                .validate(bundles)
+                .map_err(|error| EnvoyError::Validation(error.to_string()))
+        }) {
+            Ok(compiled) => Some(compiled),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), "Invalid compiled Stack; using source: {error}");
+                None
+            }
+        }
     }
 
     /// Return the sorted union of command names across all bundles.
@@ -694,7 +758,11 @@ fn read_failure(path: &Path, source: io::Error) -> Failure {
 
 /// A stack entry as a snapshot records it. A published bundle whose marker
 /// exists but cannot be read right now keeps what was recorded for it.
-fn snapshot_bundle(entry: &StackBundleEntry, recorded: Option<&SnapshotBundle>) -> SnapshotBundle {
+fn snapshot_bundle(
+    entry: &StackBundleEntry,
+    info: &BundleInfo,
+    recorded: Option<&SnapshotBundle>,
+) -> SnapshotBundle {
     let bundle = &entry.bundle;
     let version = bundle.version();
     let current = SnapshotBundle {
@@ -703,6 +771,8 @@ fn snapshot_bundle(entry: &StackBundleEntry, recorded: Option<&SnapshotBundle>) 
         name: bundle.name().to_string(),
         version: (version != BUNDLE_CHECKOUT).then_some(version),
         metadata: entry.metadata.clone(),
+        compiled_env: info.compiled_env().clone(),
+        compiled_inventory: info.compiled_inventory().map(<[String]>::to_vec),
     };
 
     match recorded {
@@ -725,7 +795,46 @@ fn snapshot_bundle(entry: &StackBundleEntry, recorded: Option<&SnapshotBundle>) 
 /// it is published, or itself when it is a checkout that is on disk.
 fn offline_bundle(saved: &SnapshotBundle, store: Option<&Store>) -> Option<Bundle> {
     let info = match &saved.version {
-        Some(version) => cached_copy(store?, &saved.namespace, &saved.name, version)?,
+        Some(version) => {
+            let metadata = saved.compiled_inventory.as_ref().filter(|inventory| {
+                inventory.len() <= 16_384
+                    && inventory
+                        .iter()
+                        .all(|name| crate::compiled_stack::json_filename(name))
+                    && inventory
+                        .iter()
+                        .map(|name| name.to_ascii_lowercase())
+                        .collect::<HashSet<_>>()
+                        .len()
+                        == inventory.len()
+                    && inventory.iter().any(|name| name == "commands.json")
+                        == saved.compiled_env.contains_key("commands.json")
+                    && saved
+                        .compiled_env
+                        .keys()
+                        .all(|name| inventory.contains(name))
+                    && saved.compiled_env.values().map(String::len).sum::<usize>()
+                        <= crate::compiled_stack::MAX_SIDECAR_SIZE
+            });
+            let cached =
+                store.and_then(|store| cached_copy(store, &saved.namespace, &saved.name, version));
+            match (cached, metadata) {
+                (Some(mut info), Some(inventory)) => {
+                    info.set_compiled_metadata(saved.compiled_env.clone(), inventory.clone());
+                    info
+                }
+                (Some(info), None) => info,
+                (None, Some(inventory)) => BundleInfo::from_compiled_snapshot(
+                    saved.path.clone(),
+                    saved.name.clone(),
+                    saved.namespace.clone(),
+                    version.clone(),
+                    saved.compiled_env.clone(),
+                    inventory.clone(),
+                ),
+                (None, None) => return None,
+            }
+        }
         None => saved.path.join(BUNDLE_ENV_DIR).is_dir().then(|| {
             BundleInfo::new(
                 saved.path.clone(),

@@ -28,6 +28,7 @@ WORKSPACE_PACKAGE_NAMES = {
 # and envoy-config (and re-exports the latter as `envoy_core::config`).
 UTILS_REACHABLE_CRATES = ("envoy-config", "envoy-core", "envoy-store")
 DIRECT_UTILS_APIS = (
+    "envoy_core::compiled_stack::compile",
     "envoy_core::bundle_cache::{resolve_bundle_cache_dir, BundleCache, BundleMeta}",
     "envoy_core::discovery::{discover_bundles_auto, Bundle, BUNDLE_DEFAULT_NAMESPACE}",
     "envoy_core::stack::Stack",
