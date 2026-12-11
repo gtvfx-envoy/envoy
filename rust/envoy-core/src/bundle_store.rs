@@ -1186,9 +1186,14 @@ mod tests {
         let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
         let cached = cached.expect("cached bundles");
         assert!(cached[0].root.starts_with(&settings.root), "command cached");
-        assert_eq!(cached[1].root, bundles[1].root, "static global not cached");
         assert_eq!(
-            cached[2].root, bundles[2].root,
+            fs::canonicalize(&cached[1].root).unwrap(),
+            fs::canonicalize(&bundles[1].root).unwrap(),
+            "static global not cached"
+        );
+        assert_eq!(
+            fs::canonicalize(&cached[2].root).unwrap(),
+            fs::canonicalize(&bundles[2].root).unwrap(),
             "static command env not cached"
         );
 
@@ -1251,7 +1256,8 @@ mod tests {
         let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
         let cached = cached.expect("cached bundles");
         assert_eq!(
-            cached[2].root, bundles[2].root,
+            fs::canonicalize(&cached[2].root).unwrap(),
+            fs::canonicalize(&bundles[2].root).unwrap(),
             "extra env owner not cached"
         );
         fs::rename(&share, temp.path().join("offline")).expect("simulate unavailable share");
