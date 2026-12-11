@@ -91,6 +91,135 @@ fn write_stack(path: &Path, namespace: &str, bundle: &Path) {
     .expect("stack should be written");
 }
 
+#[test]
+fn compiled_stack_warms_only_bundles_needed_by_the_command() {
+    let scratch = ScratchDir::new("envoy_compiled_stack");
+    let root = scratch.path();
+    let share = root.join("share");
+    #[cfg(windows)]
+    let alias =
+        vec![env::var("ComSpec").unwrap_or_else(|_| String::from(r"C:\Windows\System32\cmd.exe"))];
+    #[cfg(windows)]
+    let child_args = ["/c", "echo", "%PROJECT%"];
+    #[cfg(not(windows))]
+    let alias = vec![String::from("/bin/sh")];
+    #[cfg(not(windows))]
+    let child_args = ["-c", "printf '%s\\n' \"$PROJECT\"", ""];
+    let command = serde_json::json!({"run": {"environment": [], "alias": alias}}).to_string();
+    let mut bundles = Vec::new();
+    for (name, contents) in [
+        ("tool", command.as_str()),
+        ("settings", r#"{"PROJECT":"studio"}"#),
+        ("library", r#"{"LIBRARY":"${__BUNDLE__}/lib"}"#),
+    ] {
+        let bundle = share.join(name).join("1.0.0");
+        let env_dir = bundle.join(".envoy");
+        fs::create_dir_all(&env_dir).expect("Bundle environment directory");
+        fs::write(
+            bundle.join(".bundle"),
+            format!(r#"{{"bndlid":"gt:{name}","version":"1.0.0"}}"#),
+        )
+        .expect("Bundle marker");
+        let file = if name == "tool" {
+            "commands.json"
+        } else {
+            "global_env.json"
+        };
+        fs::write(env_dir.join(file), contents).expect("Bundle metadata");
+        bundles.push(bundle);
+    }
+    let stack = share.join("studio.estack");
+    let entries = bundles
+        .iter()
+        .map(|bundle| {
+            format!(
+                "  - path: '{}'\n",
+                bundle.display().to_string().replace('\'', "''")
+            )
+        })
+        .collect::<String>();
+    fs::write(&stack, format!("namespace: gt\nbundles:\n{entries}")).expect("Stack");
+    let sidecar = envoy_core::compiled_stack::compile(&stack).expect("compile Stack");
+    fs::write(stack.with_extension("estackc"), &sidecar).expect("compiled sidecar");
+
+    let compiled_cache = root.join("compiled-cache");
+    base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .args(["--noop", "run"])
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &compiled_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .success();
+    assert!(compiled_cache.join("bundles/gt/tool/1.0.0").is_dir());
+    assert!(compiled_cache.join("bundles/gt/library/1.0.0").is_dir());
+    assert!(!compiled_cache.join("bundles/gt/settings/1.0.0").exists());
+
+    fs::write(stack.with_extension("estackc"), b"invalid").expect("corrupt sidecar");
+    let fallback_cache = root.join("fallback-cache");
+    base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .args(["--noop", "run"])
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &fallback_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .success();
+    assert!(fallback_cache.join("bundles/gt/settings/1.0.0").is_dir());
+
+    fs::write(stack.with_extension("estackc"), &sidecar).expect("restore sidecar");
+    let assert = base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .arg("run")
+        .args(child_args)
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &compiled_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .success();
+    assert_eq!(stdout_text(&assert).trim(), "studio");
+
+    let disabled_cache = root.join("disabled-cache");
+    let assert = base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .args(["--cache", "off", "run"])
+        .args(child_args)
+        .env("ENVOY_CACHE_ROOT", &disabled_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .success();
+    assert_eq!(stdout_text(&assert).trim(), "studio");
+    assert!(!disabled_cache.exists());
+
+    fs::rename(&share, root.join("offline")).expect("disconnect share");
+    let assert = base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .arg("run")
+        .args(child_args)
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &compiled_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .success();
+    assert_eq!(stdout_text(&assert).trim(), "studio");
+    assert!(!compiled_cache.join("bundles/gt/settings/1.0.0").exists());
+
+    let assert = base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .arg("--override-bundle")
+        .arg(format!(
+            "gt:tool={}",
+            root.join("offline/tool/1.0.0").display()
+        ))
+        .arg("run")
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &compiled_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .failure();
+    assert!(stderr_text(&assert).contains("cannot apply bundle overrides"));
+}
+
 /// All JSON files dropped under `dir`, sorted by filename (chronological,
 /// since telemetry file-drop names are timestamp-prefixed).
 fn telemetry_files_in(dir: &Path) -> Vec<PathBuf> {

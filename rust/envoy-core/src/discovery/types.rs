@@ -23,6 +23,9 @@ pub struct BundleInfo {
     pub namespace: String,
     envoy_env: PathBuf,
     env_files: HashMap<String, PathBuf>,
+    compiled_env: HashMap<String, String>,
+    compiled_inventory: Option<Vec<String>>,
+    metadata_only_version: Option<String>,
 }
 
 impl BundleInfo {
@@ -37,6 +40,9 @@ impl BundleInfo {
             namespace,
             envoy_env,
             env_files,
+            compiled_env: HashMap::new(),
+            compiled_inventory: None,
+            metadata_only_version: None,
         }
     }
 
@@ -53,6 +59,101 @@ impl BundleInfo {
     /// Return all indexed `.json` files in `.envoy/`.
     pub fn env_files(&self) -> &HashMap<String, PathBuf> {
         &self.env_files
+    }
+
+    /// Environment file contents supplied by validated compiled Stack metadata.
+    pub fn compiled_env(&self) -> &HashMap<String, String> {
+        &self.compiled_env
+    }
+
+    pub(crate) fn compiled_inventory(&self) -> Option<&[String]> {
+        self.compiled_inventory.as_deref()
+    }
+
+    /// Whether only compiled metadata remains available for this Bundle.
+    pub fn is_metadata_only(&self) -> bool {
+        self.metadata_only_version.is_some()
+    }
+
+    pub(crate) fn from_compiled_snapshot(
+        root: PathBuf,
+        name: String,
+        namespace: String,
+        version: String,
+        contents: HashMap<String, String>,
+        inventory: Vec<String>,
+    ) -> Self {
+        let envoy_env = root.join(super::BUNDLE_ENV_DIR);
+        let mut bundle = Self {
+            root,
+            name,
+            namespace,
+            envoy_env,
+            env_files: HashMap::new(),
+            compiled_env: HashMap::new(),
+            compiled_inventory: None,
+            metadata_only_version: Some(version),
+        };
+        bundle.set_compiled_metadata(contents, inventory);
+        bundle
+    }
+
+    /// Attach environment contents from validated compiled Stack metadata.
+    #[cfg(test)]
+    pub(crate) fn set_compiled_env(&mut self, contents: HashMap<String, String>) {
+        let inventory = contents.keys().cloned().collect();
+        self.set_compiled_metadata(contents, inventory);
+    }
+
+    /// Attach validated contents and the complete published JSON filename inventory.
+    pub(crate) fn set_compiled_metadata(
+        &mut self,
+        contents: HashMap<String, String>,
+        inventory: Vec<String>,
+    ) {
+        for name in &inventory {
+            self.env_files
+                .entry(name.clone())
+                .or_insert_with(|| self.envoy_env.join(name));
+        }
+        self.compiled_env = contents;
+        self.compiled_inventory = Some(inventory);
+    }
+
+    /// Return this Bundle with a different root, preserving compiled metadata.
+    pub(crate) fn at_root(&self, root: PathBuf) -> Self {
+        let mut bundle = Self::new(root, self.name.clone(), self.namespace.clone());
+        if let Some(inventory) = &self.compiled_inventory {
+            bundle.set_compiled_metadata(self.compiled_env.clone(), inventory.clone());
+        }
+        bundle
+    }
+
+    pub(crate) fn without_compiled(mut self) -> Self {
+        if self.compiled_inventory.is_some() {
+            self.env_files = Self::index_env_files_for(&self.envoy_env);
+            self.compiled_env.clear();
+            self.compiled_inventory = None;
+        }
+        self
+    }
+
+    /// Whether a file requires its Bundle to be available on disk.
+    pub(crate) fn env_file_needs_bundle(&self, path: &Path) -> bool {
+        path.strip_prefix(self.envoy_env())
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(|name| self.compiled_env.get(name))
+            .is_none_or(|contents| {
+                [
+                    "__BUNDLE__",
+                    "__BUNDLE_ENV__",
+                    "__BUNDLE_NAME__",
+                    "__FILE__",
+                ]
+                .iter()
+                .any(|token| contents.contains(token))
+            })
     }
 
     /// Re-scan `.envoy/` and index all `.json` files by filename.
@@ -157,6 +258,14 @@ impl Bundle {
         Self { info }
     }
 
+    pub(crate) fn refreshed_info(&self) -> BundleInfo {
+        if self.info.is_metadata_only() {
+            self.info.clone()
+        } else {
+            self.info.at_root(self.info.root.clone())
+        }
+    }
+
     /// Return the bundle name.
     pub fn name(&self) -> &str {
         &self.info.name
@@ -177,6 +286,9 @@ impl Bundle {
     /// Production bundles read `version` from the `.bundle` marker file.
     /// Checkout bundles return [`BUNDLE_CHECKOUT`].
     pub fn version(&self) -> String {
+        if let Some(version) = &self.info.metadata_only_version {
+            return version.clone();
+        }
         let marker = self.info.root.join(super::BUNDLE_MARKER_FILE);
         let Ok(text) = fs::read_to_string(marker) else {
             return String::from(super::BUNDLE_CHECKOUT);
@@ -193,12 +305,24 @@ impl Bundle {
 
     /// Return `true` when the bundle is a published bundle directory.
     pub fn is_production(&self) -> bool {
-        self.info.root.join(super::BUNDLE_MARKER_FILE).is_file()
+        self.info.is_metadata_only() || self.info.root.join(super::BUNDLE_MARKER_FILE).is_file()
     }
 
     /// Return `true` when the bundle is a checkout bundle.
     pub fn is_checkout(&self) -> bool {
         !self.is_production()
+    }
+
+    pub(crate) fn compiled_env(&self) -> &HashMap<String, String> {
+        self.info.compiled_env()
+    }
+
+    pub(crate) fn compiled_inventory(&self) -> Option<&[String]> {
+        self.info.compiled_inventory()
+    }
+
+    pub(crate) fn is_metadata_only(&self) -> bool {
+        self.info.is_metadata_only()
     }
 
     /// Return the bundle root directory.
@@ -221,8 +345,12 @@ impl Bundle {
     /// Invalid or missing files return an empty list, matching Python.
     pub fn commands(&self) -> Vec<String> {
         let commands_file = self.info.envoy_env().join("commands.json");
-        let Ok(text) = fs::read_to_string(commands_file) else {
-            return Vec::new();
+        let text = match self.info.compiled_env().get("commands.json") {
+            Some(contents) => contents.clone(),
+            None => match fs::read_to_string(commands_file) {
+                Ok(contents) => contents,
+                Err(_) => return Vec::new(),
+            },
         };
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             return Vec::new();

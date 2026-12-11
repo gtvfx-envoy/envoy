@@ -154,6 +154,11 @@ pub trait BundleLike {
 
     /// Return the bundle name.
     fn name(&self) -> &str;
+
+    /// Return validated compiled commands, or a confirmed absence.
+    fn compiled_commands(&self) -> Option<Option<&str>> {
+        None
+    }
 }
 
 impl BundleLike for BundleInfo {
@@ -168,6 +173,11 @@ impl BundleLike for BundleInfo {
     fn name(&self) -> &str {
         &self.name
     }
+
+    fn compiled_commands(&self) -> Option<Option<&str>> {
+        self.compiled_inventory()
+            .map(|_| self.compiled_env().get("commands.json").map(String::as_str))
+    }
 }
 
 impl BundleLike for Bundle {
@@ -181,6 +191,11 @@ impl BundleLike for Bundle {
 
     fn name(&self) -> &str {
         Bundle::name(self)
+    }
+
+    fn compiled_commands(&self) -> Option<Option<&str>> {
+        self.compiled_inventory()
+            .map(|_| self.compiled_env().get("commands.json").map(String::as_str))
     }
 }
 
@@ -198,6 +213,10 @@ where
 
     fn name(&self) -> &str {
         (*self).name()
+    }
+
+    fn compiled_commands(&self) -> Option<Option<&str>> {
+        (*self).compiled_commands()
     }
 }
 
@@ -237,18 +256,26 @@ impl CommandRegistry {
             )));
         }
 
-        let wrapper_env_dir = commands_file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-
         let text = fs::read_to_string(commands_file).map_err(|error| {
             EnvoyError::EnvironmentBuild(format!(
                 "Error reading commands file {}: {error}",
                 commands_file.display()
             ))
         })?;
-        let commands_data = parse_json_with_comments::<Value>(&text).map_err(|error| {
+        self.load_from_contents(commands_file, bundle_name, &text)
+    }
+
+    fn load_from_contents(
+        &mut self,
+        commands_file: &Path,
+        bundle_name: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        let wrapper_env_dir = commands_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let commands_data = parse_json_with_comments::<Value>(text).map_err(|error| {
             EnvoyError::EnvironmentBuild(format!(
                 "Invalid JSON in commands file {}: {error}",
                 commands_file.display()
@@ -394,11 +421,17 @@ impl CommandRegistry {
     {
         for bundle in bundles {
             let commands_file = bundle.envoy_env().join("commands.json");
-            if !commands_file.exists() {
-                continue;
-            }
-
-            if let Err(error) = self.load_from_file(&commands_file, Some(&bundle.bndlid())) {
+            let result = match bundle.compiled_commands() {
+                Some(Some(contents)) => {
+                    self.load_from_contents(&commands_file, Some(&bundle.bndlid()), contents)
+                }
+                Some(None) => continue,
+                None if commands_file.exists() => {
+                    self.load_from_file(&commands_file, Some(&bundle.bndlid()))
+                }
+                None => continue,
+            };
+            if let Err(error) = result {
                 eprintln!(
                     "warning: Failed to load commands from bundle {}: {error}",
                     bundle.bndlid()

@@ -138,6 +138,12 @@ pub struct SnapshotBundle {
     /// What the stack attached to the entry.
     #[serde(default)]
     pub metadata: HashMap<String, Value>,
+    /// Validated compiled contents retained for offline environment resolution.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub compiled_env: HashMap<String, String>,
+    /// Complete JSON filename inventory when compiled contents are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_inventory: Option<Vec<String>>,
 }
 
 impl SnapshotBundle {
@@ -386,6 +392,8 @@ mod tests {
                 name: "python".to_string(),
                 version: Some("3.11.9-envoy.2".to_string()),
                 metadata: HashMap::from([("role".to_string(), Value::from("core"))]),
+                compiled_env: HashMap::new(),
+                compiled_inventory: None,
             },
             SnapshotBundle {
                 path: PathBuf::from("/work/dev"),
@@ -393,6 +401,8 @@ mod tests {
                 name: "dev".to_string(),
                 version: None,
                 metadata: HashMap::new(),
+                compiled_env: HashMap::new(),
+                compiled_inventory: None,
             },
         ];
         snapshot

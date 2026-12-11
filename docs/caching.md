@@ -18,12 +18,38 @@ envoy: cached ext:python@3.11.9-envoy.2 (140.4 MB) in 7.7 s
 
 The progress line is rewritten in place on a terminal and gone when the copies finish. When output goes to a file or a log, it is a line per bundle every few seconds instead.
 
-- Only the bundles the command needs are copied: the bundle that defines the command, every bundle's `global_env.json`, and the bundles that supply an environment file the command loads. Listing or inspecting commands (`--list`, `--info`, `--which`, `--trace`, `--diagnose`) reads bundle metadata from the share and copies nothing.
+- Only the bundles the command needs are copied. Without compiled Stack metadata, these are the bundle that defines the command, every bundle's `global_env.json`, and the bundles that supply an environment file the command loads. Listing or inspecting commands (`--list`, `--info`, `--which`, `--trace`, `--diagnose`) reads bundle metadata from the share and copies nothing.
 - A copy is built in a staging directory next to the cache and moved into place only when it is complete. Interrupting envoy (Ctrl+C, a crash, a lost connection) never leaves a partial bundle behind.
 - Later runs find the copy straight away, with no scan and no checksum of the share.
 - If envoy cannot cache a bundle, it prints one warning and runs that bundle from the share. A caching problem never stops a command.
 
 Two envoys that want the same missing bundle at once take turns: one copies it, the other waits and then reuses it.
+
+## Compiled Stack metadata
+
+`engit publish stack` can publish a binary `<name>.estackc` beside
+`<name>.estack`. Envoy uses a valid sidecar automatically; a missing sidecar
+keeps the existing behavior. A corrupt, unsupported, or mismatched sidecar
+is ignored with a warning and Envoy reads the original Bundle metadata.
+
+The sidecar stores command definitions and the raw global and command
+environment data from published Bundles. Envoy still applies environment
+operations in order and expands variables when the command runs. A Bundle
+whose only contribution is compiled environment data does not need copying
+when that data does not refer to its Bundle or file path. References to
+`__BUNDLE__`, `__BUNDLE_ENV__`, `__BUNDLE_NAME__`, or `__FILE__` keep the
+owning Bundle in the cache selection. Checkout metadata remains live.
+Bundle overrides use the ordinary live metadata path.
+
+The sidecar matches the exact Stack file and the published Bundle identities
+and versions resolved on the machine. It assumes published Bundle versions
+are immutable; changing their contents in place is not detected. A snapshot
+can retain compiled metadata for an uncached Bundle when the share is down,
+but a command still needs every Bundle whose actual files it uses.
+
+Compiled metadata can contain the same environment values as the published
+Bundles. Administrators must ensure the Stack publication location is not
+readable by people who should not read those values.
 
 ## Where the cache lives
 

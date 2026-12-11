@@ -296,6 +296,9 @@ pub enum BundleOverrideProblem {
     /// The override path doesn't exist or isn't a valid bundle root (no
     /// `.envoy/` directory), so the original bundle was left unsubstituted.
     InvalidPath { bndlid: String, path: PathBuf },
+    /// An offline Bundle exists only as compiled metadata, so its live
+    /// environment cannot be re-resolved for a different Bundle selection.
+    OfflineCompiled { bndlid: String },
 }
 
 impl BundleOverrideProblem {
@@ -303,7 +306,8 @@ impl BundleOverrideProblem {
     pub fn bndlid(&self) -> &str {
         match self {
             BundleOverrideProblem::NotFound { bndlid }
-            | BundleOverrideProblem::InvalidPath { bndlid, .. } => bndlid,
+            | BundleOverrideProblem::InvalidPath { bndlid, .. }
+            | BundleOverrideProblem::OfflineCompiled { bndlid } => bndlid,
         }
     }
 }
@@ -318,6 +322,10 @@ impl fmt::Display for BundleOverrideProblem {
                 formatter,
                 "'{bndlid}' override path is not a valid bundle root (must be a directory containing .envoy/): {}",
                 path.display()
+            ),
+            BundleOverrideProblem::OfflineCompiled { bndlid } => write!(
+                formatter,
+                "cannot apply bundle overrides while '{bndlid}' is unavailable and only its compiled metadata is present"
             ),
         }
     }
@@ -353,6 +361,16 @@ pub fn apply_bundle_overrides(
     if overrides.is_empty() {
         return (bundles, Vec::new());
     }
+    if let Some(bndlid) = bundles
+        .iter()
+        .find(|bundle| bundle.is_metadata_only())
+        .map(BundleInfo::bndlid)
+    {
+        return (
+            bundles,
+            vec![BundleOverrideProblem::OfflineCompiled { bndlid }],
+        );
+    }
 
     let mut order: Vec<&str> = Vec::new();
     let mut by_bndlid: HashMap<&str, &Path> = HashMap::new();
@@ -367,6 +385,7 @@ pub fn apply_bundle_overrides(
 
     let resolved_bundles: Vec<BundleInfo> = bundles
         .into_iter()
+        .map(BundleInfo::without_compiled)
         .map(|bundle| {
             let bndlid = bundle.bndlid();
             let Some(path) = by_bndlid.get(bndlid.as_str()).copied() else {
@@ -605,6 +624,20 @@ to see available commands."
     Ok(env_files)
 }
 
+/// Return compiled environment contents keyed by their effective runtime paths.
+pub fn compiled_env_contents(bundles: Option<&[BundleInfo]>) -> HashMap<PathBuf, String> {
+    bundles
+        .into_iter()
+        .flatten()
+        .flat_map(|bundle| {
+            bundle
+                .compiled_env()
+                .iter()
+                .map(|(name, contents)| (bundle.envoy_env().join(name), contents.clone()))
+        })
+        .collect()
+}
+
 /// Prepare a subprocess environment and return it alongside the command.
 ///
 /// This ports `_prepareEnv()` from `py/envoy/proc.py`.
@@ -648,12 +681,41 @@ pub fn prepare_env(
         })?
     };
 
+    if let Some(owner) = command.envoy_env_dir.as_deref().and_then(|directory| {
+        bundles
+            .into_iter()
+            .flatten()
+            .find(|bundle| bundle.is_metadata_only() && bundle.envoy_env() == directory)
+    }) {
+        return Err(EnvoyError::EnvironmentBuild(format!(
+            "Cannot run '{command_name}': Bundle {} is unavailable and was not cached",
+            owner.bndlid()
+        )));
+    }
+
     let env_files = collect_env_files(env_source, registry, bundles)?;
+    for path in &env_files {
+        if let Some(owner) = bundles
+            .into_iter()
+            .flatten()
+            .filter(|bundle| bundle.is_metadata_only() && path.starts_with(&bundle.root))
+            .max_by_key(|bundle| bundle.root.as_os_str().len())
+        {
+            if owner.env_file_needs_bundle(path) {
+                return Err(EnvoyError::EnvironmentBuild(format!(
+                    "Cannot load {}: Bundle {} is unavailable and was not cached",
+                    path.display(),
+                    owner.bndlid()
+                )));
+            }
+        }
+    }
     let allowlist = allowlist.map(|items| items.iter().cloned().collect::<HashSet<_>>());
     let env_manager = EnvironmentManager::new(inherit_env, allowlist);
 
+    let compiled_contents = compiled_env_contents(bundles);
     let mut env = env_manager
-        .prepare_environment(&env_files, None, None, None)
+        .prepare_environment_from_sources(&env_files, &compiled_contents, None, None, None)
         .map_err(|error| {
             EnvoyError::EnvironmentBuild(format!(
                 "Failed to prepare environment for '{env_source}': {error}"
