@@ -459,6 +459,39 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_compiled_publication_is_not_discovered() {
+        let temp = tempdir().expect("temporary directory");
+        let root = temp.path();
+        write_named_stack_versions(root, "studio", &[("old", "bundles: []")]);
+        let staged = root.join("studio").join("new");
+        fs::create_dir_all(&staged).expect("new version directory");
+        fs::write(staged.join("studio.estackc"), b"compiled").expect("published sidecar");
+        fs::write(staged.join(".studio.123.estack"), "bundles: []").expect("staged Stack");
+
+        let roots = join_roots(&[root]);
+        with_stack_roots_env(Some(&roots), || {
+            let versions = list_stack_versions("studio");
+            assert_eq!(versions.len(), 1);
+            assert_eq!(versions[0].0, "old");
+            assert_eq!(list_named_stacks()[0].version, "old");
+
+            fs::rename(
+                staged.join(".studio.123.estack"),
+                staged.join("studio.estack"),
+            )
+            .expect("publish Stack last");
+            set_stack_modified_time(
+                &staged.join("studio.estack"),
+                SystemTime::now() + Duration::from_secs(2),
+            );
+            let versions = list_stack_versions("studio");
+            assert_eq!(versions.len(), 2);
+            assert!(versions.iter().any(|(version, _)| version == "new"));
+            assert_eq!(list_named_stacks()[0].version, "new");
+        });
+    }
+
+    #[test]
     fn roots_from_str_trims_entries_and_uses_absolute_paths() {
         let temp = tempdir().expect("failed to create temp dir");
         let existing_root = temp.path().join("existing");
