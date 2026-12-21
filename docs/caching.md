@@ -31,6 +31,8 @@ Two envoys that want the same missing bundle at once take turns: one copies it, 
 `<name>.estack`. Envoy uses a valid sidecar automatically; a missing sidecar
 keeps the existing behavior. A corrupt, unsupported, or mismatched sidecar
 is ignored with a warning and Envoy reads the original Bundle metadata.
+For portable command discovery, compilation requires the command definition
+file to be named exactly `commands.json`, including lowercase letters.
 
 The sidecar stores command definitions and the raw global and command
 environment data from published Bundles. Envoy still applies environment
@@ -46,6 +48,7 @@ and versions resolved on the machine. It assumes published Bundle versions
 are immutable; changing their contents in place is not detected. A snapshot
 can retain compiled metadata for an uncached Bundle when the share is down,
 but a command still needs every Bundle whose actual files it uses.
+Older Envoy versions cannot use snapshots written by this version.
 
 Compiled metadata can contain the same environment values as the published
 Bundles. Administrators must ensure the Stack publication location is not

@@ -23,7 +23,7 @@ use crate::error::{EnvoyError, Result};
 use crate::json_util::parse_json_with_comments;
 use crate::stack::Stack;
 
-const MAGIC: &[u8] = b"ENVSTK\0\x02";
+const MAGIC: &[u8] = b"ENVSTK\0\x03";
 const DIGEST_LEN: usize = 32;
 /// Maximum encoded sidecar and individual input size.
 pub const MAX_SIDECAR_SIZE: usize = 16 * 1024 * 1024;
@@ -128,7 +128,7 @@ fn filename(name: &str) -> bool {
         && name != "."
         && name != ".."
         && name.ends_with(".json")
-        && name != "commands.json"
+        && !name.eq_ignore_ascii_case("commands.json")
         && !name.chars().any(|c| {
             c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
@@ -152,6 +152,15 @@ fn inventory(env_dir: &Path) -> Result<BTreeSet<String>> {
             source,
         })?;
         let path = item.path();
+        let filename = item.file_name();
+        if filename.to_str().is_some_and(|name| {
+            name != "commands.json" && name.eq_ignore_ascii_case("commands.json")
+        }) {
+            return Err(invalid(format!(
+                "noncanonical commands filename: {}",
+                path.display()
+            )));
+        }
         if path.extension() != Some(OsStr::new("json")) {
             continue;
         }
@@ -162,8 +171,7 @@ fn inventory(env_dir: &Path) -> Result<BTreeSet<String>> {
         if !metadata.is_file() {
             continue;
         }
-        let name = item
-            .file_name()
+        let name = filename
             .into_string()
             .map_err(|_| invalid("non-UTF-8 JSON filename"))?;
         if !json_filename(&name) || !portable_names.insert(name.to_ascii_lowercase()) {
@@ -728,6 +736,25 @@ mod tests {
         assert!(decode(&original[..original.len() - 1], &source).is_err());
         assert!(decode(&vec![0; MAX_SIDECAR_SIZE + 1], &source).is_err());
         assert!(decode(b"not a sidecar", &source).is_err());
+        let mut old = original;
+        old[MAGIC.len() - 1] = 2;
+        assert!(decode(&old, &source).is_err());
+    }
+
+    #[test]
+    fn refuses_case_variant_command_files_on_every_platform() {
+        let fixture = Fixture::new();
+        let bundle = fixture.bundle("alpha", true);
+        let stack = fixture.stack(&["alpha"]);
+        for name in ["Commands.json", "commands.JSON", "COMMANDS.Json"] {
+            let path = bundle.join(".envoy").join(name);
+            fs::write(&path, r#"{"run":{"environment":[]}}"#).unwrap();
+            let error = compile(&stack).expect_err("case variant must not be compiled");
+            assert!(error.to_string().contains("noncanonical commands filename"));
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(bundle.join(".envoy").join("commands.json"), "{}").unwrap();
+        compile(&stack).expect("canonical commands filename is supported");
     }
 
     #[test]
@@ -809,6 +836,13 @@ mod tests {
         };
         json_files.insert("../secret.json".to_string());
         assert!(decode(&encode(&unsafe_name).unwrap(), &source).is_err());
+
+        let mut alias = decode(&compile(&path).unwrap(), &source).unwrap().0;
+        let CompiledBundle::Published { json_files, .. } = &mut alias.bundles[0] else {
+            panic!("published");
+        };
+        json_files.insert("Commands.json".to_string());
+        assert!(decode(&encode(&alias).unwrap(), &source).is_err());
     }
 
     #[test]

@@ -110,7 +110,7 @@ def testCompiledStackEnvironmentAndDiagnostics(tmp_path, monkeypatch):
             },
         ],
     }
-    data = b"ENVSTK\0\x02" + json.dumps(payload).encode("utf-8")
+    data = b"ENVSTK\0\x03" + json.dumps(payload).encode("utf-8")
     stack.with_suffix(".estackc").write_bytes(data + hashlib.sha256(data).digest())
     monkeypatch.setenv("ENVOY_STACK", str(stack))
     monkeypatch.setenv("ENVOY_CACHE", "on")

@@ -318,7 +318,10 @@ this machine ({})",
 
         let stamp = stack_snapshot::stamp_of(&self.path);
         if let Some(saved) = &saved {
-            if saved.bundles == bundles && saved.is_of(&self.path, stamp) {
+            if saved.schema == stack_snapshot::SCHEMA
+                && saved.bundles == bundles
+                && saved.is_of(&self.path, stamp)
+            {
                 stack_snapshot::confirm(cache_root, selector);
                 return Ok(false);
             }
@@ -969,6 +972,7 @@ mod tests {
     use crate::path_test::assert_same_path;
     use crate::runtime::{apply_bundle_overrides, load_registry};
     use crate::stack_registry::STACK_ROOTS_VAR;
+    use crate::stack_snapshot;
     use envoy_store::{EntryKey, Quiet};
 
     struct EnvVarGuard {
@@ -1675,6 +1679,22 @@ mod tests {
         assert!(
             !second.save_snapshot(&studio.cache).expect("saves"),
             "unchanged"
+        );
+
+        let selector = stack_snapshot::Selector::parse(&studio.arg());
+        let (mut legacy, _) = stack_snapshot::load(&studio.cache, &selector).expect("snapshot");
+        legacy.schema = 1;
+        stack_snapshot::save(&studio.cache, &selector, &legacy).expect("legacy snapshot");
+        assert!(
+            second.save_snapshot(&studio.cache).expect("saves"),
+            "an older snapshot schema is upgraded even when the Stack is unchanged"
+        );
+        assert_eq!(
+            stack_snapshot::load(&studio.cache, &selector)
+                .unwrap()
+                .0
+                .schema,
+            stack_snapshot::SCHEMA
         );
 
         let python = studio

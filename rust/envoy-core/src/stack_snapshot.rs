@@ -27,7 +27,7 @@ use crate::discovery::lexical_normalize;
 use crate::stack_registry::is_stack_name;
 
 /// The layout of a snapshot file. A file with a newer layout is ignored.
-const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 2;
 
 /// Where, under the cache root, snapshots are kept.
 const FOLDER: [&str; 2] = ["snapshots", "stacks"];
@@ -439,6 +439,23 @@ mod tests {
         assert!(confirmed.elapsed().expect("in the past") < Duration::from_secs(60));
         assert_eq!(found.bundles[0].label(), "ext:python@3.11.9-envoy.2");
         assert_eq!(found.bundles[1].label(), "gt:dev");
+    }
+
+    #[test]
+    fn reads_legacy_snapshots_but_writes_a_new_schema() {
+        let root = tempdir().expect("tempdir is created");
+        let selector = Selector::Name("studio".to_string());
+        let mut legacy = snapshot_of(&selector);
+        legacy.schema = 1;
+        save(root.path(), &selector, &legacy).expect("legacy snapshot");
+        assert_eq!(load(root.path(), &selector).unwrap().0.schema, 1);
+
+        let current = snapshot_of(&selector);
+        save(root.path(), &selector, &current).expect("current snapshot");
+        let text = fs::read_to_string(path_for(root.path(), &selector)).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(value["schema"].as_u64().unwrap() > 1);
+        assert_eq!(load(root.path(), &selector).unwrap().0, current);
     }
 
     #[test]
