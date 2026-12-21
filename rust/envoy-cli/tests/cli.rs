@@ -156,6 +156,19 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
     assert!(compiled_cache.join("bundles/gt/library/1.0.0").is_dir());
     assert!(!compiled_cache.join("bundles/gt/settings/1.0.0").exists());
 
+    let blocked_cache = root.join("blocked-snapshot-cache");
+    fs::create_dir_all(&blocked_cache).expect("cache root");
+    fs::write(blocked_cache.join("snapshots"), "not a directory").expect("block snapshots");
+    let assert = base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .args(["--noop", "run"])
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &blocked_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .success();
+    assert!(stderr_text(&assert).contains("could not remember stack studio for offline use"));
+
     fs::write(stack.with_extension("estackc"), b"invalid").expect("corrupt sidecar");
     let fallback_cache = root.join("fallback-cache");
     base_command()

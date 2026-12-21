@@ -817,13 +817,10 @@ fn remember_stack(stack: Option<&Stack>, cache: &CacheSettings, verbose: bool) {
     match stack.save_snapshot(&cache.root) {
         Ok(true) => debug(verbose, &format!("Remembered stack {}", stack.name())),
         Ok(false) => {}
-        Err(error) => debug(
-            verbose,
-            &format!(
-                "Could not remember stack {}: {}",
-                stack.name(),
-                display_envoy_error(&error)
-            ),
+        Err(error) => eprintln!(
+            "envoy: could not remember stack {} for offline use: {}",
+            stack.name(),
+            display_envoy_error(&error)
         ),
     }
 }
