@@ -799,22 +799,13 @@ fn snapshot_bundle(
 fn offline_bundle(saved: &SnapshotBundle, store: Option<&Store>) -> Option<Bundle> {
     let info = match &saved.version {
         Some(version) if version == crate::discovery::BUNDLE_DEV => {
-            if !saved.path.join(BUNDLE_ENV_DIR).is_dir() {
-                return None;
+            let bundle = Bundle::new(&saved.path, None).ok()?;
+            if bundle.bndlid() == format!("{}:{}", saved.namespace, saved.name)
+                && bundle.version() == crate::discovery::BUNDLE_DEV
+            {
+                return Some(bundle);
             }
-            let info = BundleInfo::new(
-                saved.path.clone(),
-                saved.name.clone(),
-                saved.namespace.clone(),
-            );
-            match crate::compiled_stack::identity(&info) {
-                Ok(Some((id, version)))
-                    if id == info.bndlid() && version == crate::discovery::BUNDLE_DEV =>
-                {
-                    info
-                }
-                _ => return None,
-            }
+            return None;
         }
         Some(version) => {
             let metadata = saved.compiled_inventory.as_ref().filter(|inventory| {
@@ -1774,6 +1765,36 @@ mod tests {
 
         fs::rename(&source, temp.path().join("unavailable")).unwrap();
         assert!(super::offline_bundle(&saved, Some(&store)).is_none());
+    }
+
+    #[test]
+    fn offline_dev_snapshot_accepts_identity_inferred_from_its_source_layout() {
+        let temp = tempdir().expect("temporary directory");
+        let source = temp.path().join("gt").join("maya");
+        fs::create_dir_all(source.join(".envoy")).unwrap();
+        fs::write(source.join(".bundle"), r#"{"version":"dev"}"#).unwrap();
+        let original = crate::discovery::Bundle::new(&source, None).expect("live dev Bundle");
+        let saved = stack_snapshot::SnapshotBundle {
+            path: original.path().to_path_buf(),
+            namespace: original.namespace().into(),
+            name: original.name().into(),
+            version: Some("dev".into()),
+            metadata: Default::default(),
+            compiled_env: Default::default(),
+            compiled_inventory: None,
+        };
+        let restored = super::offline_bundle(&saved, None).expect("restored live dev Bundle");
+        assert_eq!(restored.bndlid(), original.bndlid());
+        assert_same_path(restored.path(), &source);
+
+        fs::write(
+            source.join(".bundle"),
+            r#"{"bndlid":"gt:other","version":"dev"}"#,
+        )
+        .unwrap();
+        assert!(super::offline_bundle(&saved, None).is_none());
+        fs::write(source.join(".bundle"), r#"{"version":"1.0"}"#).unwrap();
+        assert!(super::offline_bundle(&saved, None).is_none());
     }
 
     #[test]
