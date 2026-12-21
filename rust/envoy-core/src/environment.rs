@@ -502,6 +502,29 @@ impl EnvironmentManager {
         trace_out: Option<&mut Vec<TraceEvent>>,
         allowlist_out: Option<&mut Vec<String>>,
     ) -> Result<HashMap<String, String>> {
+        self.load_env_from_sources(
+            env_files,
+            &HashMap::new(),
+            base_env,
+            trace_var,
+            trace_out,
+            allowlist_out,
+        )
+    }
+
+    /// Load environment files, using supplied contents where available.
+    ///
+    /// The paths remain the source of file-scoped variables and diagnostics.
+    /// Entries without supplied contents are read from disk as usual.
+    pub fn load_env_from_sources(
+        &self,
+        env_files: &[PathBuf],
+        contents_by_path: &HashMap<PathBuf, String>,
+        base_env: Option<&HashMap<String, String>>,
+        trace_var: Option<&str>,
+        trace_out: Option<&mut Vec<TraceEvent>>,
+        allowlist_out: Option<&mut Vec<String>>,
+    ) -> Result<HashMap<String, String>> {
         if env_files.is_empty() {
             return Ok(base_env.cloned().unwrap_or_default());
         }
@@ -513,19 +536,23 @@ impl EnvironmentManager {
         let mut allowlist_out = allowlist_out;
 
         for env_file in env_files {
-            if !env_file.exists() {
-                return Err(environment_build(format!(
-                    "Environment file not found: {}",
-                    env_file.display()
-                )));
-            }
-
-            let contents = fs::read_to_string(env_file).map_err(|error| {
-                environment_build(format!(
-                    "Error reading environment file {}: {error}",
-                    env_file.display()
-                ))
-            })?;
+            let contents = match contents_by_path.get(env_file) {
+                Some(contents) => contents.clone(),
+                None => {
+                    if !env_file.exists() {
+                        return Err(environment_build(format!(
+                            "Environment file not found: {}",
+                            env_file.display()
+                        )));
+                    }
+                    fs::read_to_string(env_file).map_err(|error| {
+                        environment_build(format!(
+                            "Error reading environment file {}: {error}",
+                            env_file.display()
+                        ))
+                    })?
+                }
+            };
             let parsed = parse_json_with_comments::<OrderedValue>(&contents).map_err(|error| {
                 environment_build(format!(
                     "Invalid JSON in environment file {}: {error}",
@@ -719,6 +746,24 @@ impl EnvironmentManager {
         trace_var: Option<&str>,
         trace_out: Option<&mut Vec<TraceEvent>>,
     ) -> Result<HashMap<String, String>> {
+        self.prepare_environment_from_sources(
+            env_files,
+            &HashMap::new(),
+            env_overrides,
+            trace_var,
+            trace_out,
+        )
+    }
+
+    /// Prepare a subprocess environment from disk and supplied file contents.
+    pub fn prepare_environment_from_sources(
+        &self,
+        env_files: &[PathBuf],
+        contents_by_path: &HashMap<PathBuf, String>,
+        env_overrides: Option<&HashMap<String, String>>,
+        trace_var: Option<&str>,
+        trace_out: Option<&mut Vec<TraceEvent>>,
+    ) -> Result<HashMap<String, String>> {
         let mut result_env = if self.inherit_env {
             current_process_env()
         } else {
@@ -739,8 +784,9 @@ impl EnvironmentManager {
         };
 
         let mut allowlist_additions = Vec::new();
-        let file_env = self.load_env_from_files(
+        let file_env = self.load_env_from_sources(
             env_files,
+            contents_by_path,
             Some(&result_env),
             trace_var,
             trace_out,
@@ -789,6 +835,16 @@ impl EnvironmentManager {
         env_files: &[PathBuf],
         base_env: Option<&HashMap<String, String>>,
     ) -> Result<(HashMap<String, String>, Vec<TraceEvent>)> {
+        self.diagnose_environment_from_sources(env_files, &HashMap::new(), base_env)
+    }
+
+    /// Diagnose environment entries from disk and supplied file contents.
+    pub fn diagnose_environment_from_sources(
+        &self,
+        env_files: &[PathBuf],
+        contents_by_path: &HashMap<PathBuf, String>,
+        base_env: Option<&HashMap<String, String>>,
+    ) -> Result<(HashMap<String, String>, Vec<TraceEvent>)> {
         if env_files.is_empty() {
             let base = base_env.cloned().unwrap_or_default();
             return Ok((base, Vec::new()));
@@ -801,19 +857,23 @@ impl EnvironmentManager {
 
         // Parse all files first (same error handling as load_env_from_files).
         for env_file in env_files {
-            if !env_file.exists() {
-                return Err(environment_build(format!(
-                    "Environment file not found: {}",
-                    env_file.display()
-                )));
-            }
-
-            let contents = fs::read_to_string(env_file).map_err(|error| {
-                environment_build(format!(
-                    "Error reading environment file {}: {error}",
-                    env_file.display()
-                ))
-            })?;
+            let contents = match contents_by_path.get(env_file) {
+                Some(contents) => contents.clone(),
+                None => {
+                    if !env_file.exists() {
+                        return Err(environment_build(format!(
+                            "Environment file not found: {}",
+                            env_file.display()
+                        )));
+                    }
+                    fs::read_to_string(env_file).map_err(|error| {
+                        environment_build(format!(
+                            "Error reading environment file {}: {error}",
+                            env_file.display()
+                        ))
+                    })?
+                }
+            };
             let parsed = parse_json_with_comments::<OrderedValue>(&contents).map_err(|error| {
                 environment_build(format!(
                     "Invalid JSON in environment file {}: {error}",
@@ -1321,6 +1381,53 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, contents).expect("test env file should be written");
         path
+    }
+
+    #[test]
+    fn supplied_environment_contents_match_disk_and_can_mix_with_live_files() {
+        let temp = tempdir().expect("temporary directory");
+        let env_dir = temp.path().join("bundle").join(".envoy");
+        fs::create_dir_all(&env_dir).expect("environment directory");
+        let first = write_env_file(
+            &env_dir,
+            "global_env.json",
+            r#"{"ROOT":"${__BUNDLE__}","VALUE":"first"}"#,
+        );
+        let second = write_env_file(&env_dir, "command.json", r#"{"+=VALUE":"second"}"#);
+        let manager = EnvironmentManager::new(false, None);
+        let files = vec![first.clone(), second.clone()];
+        let mut expected_trace = Vec::new();
+        let expected = manager
+            .load_env_from_files(&files, None, Some("VALUE"), Some(&mut expected_trace), None)
+            .expect("disk environment");
+        let expected_diagnostics = manager
+            .diagnose_environment(&files, None)
+            .expect("disk diagnostics");
+        let content = fs::read_to_string(&first).expect("source contents");
+        fs::remove_file(&first).expect("remove compiled source");
+        let supplied = HashMap::from([(first, content)]);
+        let mut actual_trace = Vec::new();
+        let actual = manager
+            .load_env_from_sources(
+                &files,
+                &supplied,
+                None,
+                Some("VALUE"),
+                Some(&mut actual_trace),
+                None,
+            )
+            .expect("mixed environment");
+        assert_eq!(actual, expected);
+        assert_eq!(actual_trace, expected_trace);
+        assert_eq!(
+            manager
+                .diagnose_environment_from_sources(&files, &supplied, None)
+                .expect("mixed diagnostics"),
+            expected_diagnostics
+        );
+        assert!(manager
+            .load_env_from_files(&files, None, None, None, None)
+            .is_err());
     }
 
     #[test]

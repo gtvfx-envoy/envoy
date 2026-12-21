@@ -14,10 +14,9 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +26,7 @@ use crate::discovery::lexical_normalize;
 use crate::stack_registry::is_stack_name;
 
 /// The layout of a snapshot file. A file with a newer layout is ignored.
-const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 2;
 
 /// Where, under the cache root, snapshots are kept.
 const FOLDER: [&str; 2] = ["snapshots", "stacks"];
@@ -35,6 +34,7 @@ const FOLDER: [&str; 2] = ["snapshots", "stacks"];
 /// A confirmation younger than this is not refreshed, so a warm run does not
 /// write a file every time.
 const CONFIRM_EVERY: Duration = Duration::from_secs(60 * 60);
+const TEMP_ATTEMPTS: usize = 32;
 
 /// What a user selected: a stack published under a name, or an `.estack` file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -138,6 +138,12 @@ pub struct SnapshotBundle {
     /// What the stack attached to the entry.
     #[serde(default)]
     pub metadata: HashMap<String, Value>,
+    /// Validated compiled contents retained for offline environment resolution.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub compiled_env: HashMap<String, String>,
+    /// Complete JSON filename inventory when compiled contents are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_inventory: Option<Vec<String>>,
 }
 
 impl SnapshotBundle {
@@ -281,13 +287,42 @@ pub fn load(root: &Path, selector: &Selector) -> Option<(Snapshot, SystemTime)> 
 /// Keep `snapshot` for `selector`. It goes to a temporary file first and is
 /// renamed into place, so a reader never sees half a file.
 pub fn save(root: &Path, selector: &Selector, snapshot: &Snapshot) -> io::Result<()> {
+    save_with_names(root, selector, snapshot, temporary_for)
+}
+
+fn save_with_names(
+    root: &Path,
+    selector: &Selector,
+    snapshot: &Snapshot,
+    mut next_name: impl FnMut(&Path) -> PathBuf,
+) -> io::Result<()> {
     let folder = folder(root);
     fs::create_dir_all(&folder)?;
     let path = folder.join(selector.file_name());
-    let temporary = temporary_for(&path);
-
     let text = serde_json::to_string_pretty(snapshot).map_err(io::Error::other)?;
-    fs::write(&temporary, text)?;
+    let mut temporary = None;
+    for _ in 0..TEMP_ATTEMPTS {
+        let candidate = next_name(&path);
+        let mut file = match create_temporary(&candidate) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = file.write_all(text.as_bytes()) {
+            drop(file);
+            let _ = fs::remove_file(&candidate);
+            return Err(error);
+        }
+        drop(file);
+        temporary = Some(candidate);
+        break;
+    }
+    let temporary = temporary.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("could not create a unique temporary snapshot after {TEMP_ATTEMPTS} attempts"),
+        )
+    })?;
     if let Err(error) = fs::rename(&temporary, &path) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
@@ -295,16 +330,21 @@ pub fn save(root: &Path, selector: &Selector, snapshot: &Snapshot) -> io::Result
     Ok(())
 }
 
+fn create_temporary(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// A name for the file a save is written to before it replaces `path`. It is
-/// different for every save, so envoys in other processes and threads in this
-/// one, saving the same snapshot at once, never write into each other's file.
+/// generated independently for each attempt, including after a process restart.
 fn temporary_for(path: &Path) -> PathBuf {
-    static SAVES: AtomicU64 = AtomicU64::new(0);
-    path.with_extension(format!(
-        "tmp{}-{}",
-        std::process::id(),
-        SAVES.fetch_add(1, Ordering::Relaxed)
-    ))
+    path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()))
 }
 
 /// A named stack that has run on this machine.
@@ -386,6 +426,8 @@ mod tests {
                 name: "python".to_string(),
                 version: Some("3.11.9-envoy.2".to_string()),
                 metadata: HashMap::from([("role".to_string(), Value::from("core"))]),
+                compiled_env: HashMap::new(),
+                compiled_inventory: None,
             },
             SnapshotBundle {
                 path: PathBuf::from("/work/dev"),
@@ -393,6 +435,8 @@ mod tests {
                 name: "dev".to_string(),
                 version: None,
                 metadata: HashMap::new(),
+                compiled_env: HashMap::new(),
+                compiled_inventory: None,
             },
         ];
         snapshot
@@ -412,6 +456,23 @@ mod tests {
         assert!(confirmed.elapsed().expect("in the past") < Duration::from_secs(60));
         assert_eq!(found.bundles[0].label(), "ext:python@3.11.9-envoy.2");
         assert_eq!(found.bundles[1].label(), "gt:dev");
+    }
+
+    #[test]
+    fn reads_legacy_snapshots_but_writes_a_new_schema() {
+        let root = tempdir().expect("tempdir is created");
+        let selector = Selector::Name("studio".to_string());
+        let mut legacy = snapshot_of(&selector);
+        legacy.schema = 1;
+        save(root.path(), &selector, &legacy).expect("legacy snapshot");
+        assert_eq!(load(root.path(), &selector).unwrap().0.schema, 1);
+
+        let current = snapshot_of(&selector);
+        save(root.path(), &selector, &current).expect("current snapshot");
+        let text = fs::read_to_string(path_for(root.path(), &selector)).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(value["schema"].as_u64().unwrap() > 1);
+        assert_eq!(load(root.path(), &selector).unwrap().0, current);
     }
 
     #[test]
@@ -481,6 +542,94 @@ mod tests {
                 "{temporary:?} must not look like a snapshot to `remembered`"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_and_replaced_snapshots_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().expect("tempdir is created");
+        let temporary = root.path().join("temporary");
+        create_temporary(&temporary).expect("temporary snapshot");
+        assert_eq!(
+            fs::metadata(&temporary).unwrap().permissions().mode() & 0o077,
+            0
+        );
+
+        let selector = Selector::Name("studio".to_string());
+        save(root.path(), &selector, &snapshot_of(&selector)).expect("first save");
+        let path = path_for(root.path(), &selector);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        save(root.path(), &selector, &snapshot_of(&selector)).expect("replace snapshot");
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn temporary_snapshot_does_not_overwrite_existing_file() {
+        let root = tempdir().expect("tempdir is created");
+        let path = root.path().join("temporary");
+        fs::write(&path, "original").unwrap();
+        assert_eq!(
+            create_temporary(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn snapshot_save_retries_existing_temporary_names() {
+        let root = tempdir().expect("tempdir is created");
+        let selector = Selector::Name("studio".to_string());
+        let directory = folder(root.path());
+        fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("stale-first");
+        let second = directory.join("stale-second");
+        let fresh = directory.join("fresh");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        let mut names = [first.clone(), second.clone(), fresh].into_iter();
+        let snapshot = snapshot_of(&selector);
+
+        save_with_names(root.path(), &selector, &snapshot, |_| names.next().unwrap())
+            .expect("save after collisions");
+
+        assert_eq!(load(root.path(), &selector).unwrap().0, snapshot);
+        assert_eq!(fs::read_to_string(first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(second).unwrap(), "second");
+    }
+
+    #[test]
+    fn snapshot_save_reports_collision_exhaustion_and_other_errors() {
+        let root = tempdir().expect("tempdir is created");
+        let selector = Selector::Name("studio".to_string());
+        let directory = folder(root.path());
+        fs::create_dir_all(&directory).unwrap();
+        let original = snapshot_of(&selector);
+        save(root.path(), &selector, &original).expect("existing snapshot");
+        let mut changed = original.clone();
+        changed.registry_version = Some("new".to_string());
+        let existing = directory.join("stale");
+        fs::write(&existing, "original").unwrap();
+        let mut attempts = 0;
+        let error = save_with_names(root.path(), &selector, &changed, |_| {
+            attempts += 1;
+            existing.clone()
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(attempts, TEMP_ATTEMPTS);
+        assert_eq!(fs::read_to_string(existing).unwrap(), "original");
+        assert_eq!(load(root.path(), &selector).unwrap().0, original);
+
+        let mut attempts = 0;
+        let error = save_with_names(root.path(), &selector, &snapshot_of(&selector), |_| {
+            attempts += 1;
+            directory.join("missing").join("temporary")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
     }
 
     #[test]

@@ -6,9 +6,9 @@
 use std::time::SystemTime;
 
 use envoy_core::bundle_store::{
-    existing_store, format_bytes, last_prune, on_network, open_store, summarize, warm,
-    warm_command, CacheSettings, Health, LongPaths, PathCap, ProgressPrinter, PrunePolicy,
-    WarmReport,
+    existing_store, format_bytes, last_prune, missing_published_snapshot_bundles, on_network,
+    open_store, summarize, warm, warm_command, CacheSettings, Health, LongPaths, PathCap,
+    ProgressPrinter, PrunePolicy, WarmReport,
 };
 use envoy_core::commands::CommandRegistry;
 use envoy_core::discovery::BundleInfo;
@@ -245,6 +245,7 @@ pub(crate) fn warm_cache(
     command: Option<&str>,
     env_override: Option<&str>,
     settings: &CacheSettings,
+    unavailable: &[String],
 ) -> i32 {
     if !settings.enabled {
         println!(
@@ -269,10 +270,18 @@ pub(crate) fn warm_cache(
     };
 
     let printer = ProgressPrinter::new();
-    let report = match command {
+    let mut report = match command {
         Some(name) => warm_command(registry, bundles, name, env_override, &store, &printer),
         None => warm(bundles, &store, &printer),
     };
+
+    if command.is_none() {
+        for label in missing_published_snapshot_bundles(unavailable, bundles) {
+            report
+                .failed
+                .push((label, "Bundle unavailable and not cached".to_string()));
+        }
+    }
 
     print_warm_report(&report, settings);
     i32::from(!report.failed.is_empty())
@@ -289,7 +298,7 @@ fn print_warm_report(report: &WarmReport, settings: &CacheSettings) {
 
     if !report.failed.is_empty() {
         println!(
-            "Could not cache {} (they still run from where they are):",
+            "Could not cache {}:",
             count(report.failed.len(), "bundle", "bundles")
         );
         for (label, reason) in &report.failed {

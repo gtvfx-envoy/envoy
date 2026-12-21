@@ -114,7 +114,10 @@ pub fn discover_bundles_auto_with(snapshots: Option<&Path>) -> Result<Vec<Bundle
         let bundles = stack.bundle_infos()?;
         if let Some(root) = snapshots {
             if let Err(error) = stack.save_snapshot(root) {
-                tracing::debug!("Could not remember stack {}: {error}", stack.name());
+                tracing::warn!(
+                    "Could not remember stack {} for offline use: {error}",
+                    stack.name()
+                );
             }
         }
         if let Some(info) = stack.snapshot_info() {

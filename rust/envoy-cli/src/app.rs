@@ -448,6 +448,10 @@ fn run_cli(cli: Cli, raw_argv: &[String]) -> i32 {
             target,
             cli.env.as_deref(),
             &cache,
+            stack
+                .as_ref()
+                .and_then(Stack::snapshot_info)
+                .map_or(&[], |info| info.unavailable.as_slice()),
         );
         return emission(CommandKind::Noop)
             .with_stack(stack.as_ref())
@@ -813,13 +817,10 @@ fn remember_stack(stack: Option<&Stack>, cache: &CacheSettings, verbose: bool) {
     match stack.save_snapshot(&cache.root) {
         Ok(true) => debug(verbose, &format!("Remembered stack {}", stack.name())),
         Ok(false) => {}
-        Err(error) => debug(
-            verbose,
-            &format!(
-                "Could not remember stack {}: {}",
-                stack.name(),
-                display_envoy_error(&error)
-            ),
+        Err(error) => eprintln!(
+            "envoy: could not remember stack {} for offline use: {}",
+            stack.name(),
+            display_envoy_error(&error)
         ),
     }
 }
@@ -1091,7 +1092,11 @@ resolved environment.)",
 
     let allowlist_set = env_allowlist.map(|values| values.iter().cloned().collect::<HashSet<_>>());
     let env_manager = EnvironmentManager::new(inherit_env, allowlist_set);
-    match env_manager.diagnose_environment(&env_files, None) {
+    match env_manager.diagnose_environment_from_sources(
+        &env_files,
+        &envoy_core::runtime::compiled_env_contents(bundles),
+        None,
+    ) {
         Ok((final_env, _trace_events)) => {
             println!("Resolved variables: {}", final_env.len());
             let mut names: Vec<&String> = final_env.keys().collect();
@@ -1218,7 +1223,13 @@ fn show_which(
 
     let allowlist = env_allowlist.map(|values| values.iter().cloned().collect::<HashSet<_>>());
     let env_manager = EnvironmentManager::new(inherit_env, allowlist);
-    let env = match env_manager.prepare_environment(&env_files, None, None, None) {
+    let env = match env_manager.prepare_environment_from_sources(
+        &env_files,
+        &envoy_core::runtime::compiled_env_contents(bundles),
+        None,
+        None,
+        None,
+    ) {
         Ok(env) => env,
         Err(error) => {
             eprintln!(
@@ -1576,8 +1587,9 @@ fn trace_command(
     let allowlist = env_allowlist.map(|values| values.iter().cloned().collect::<HashSet<_>>());
     let env_manager = EnvironmentManager::new(inherit_env, allowlist);
     let mut trace_events = Vec::new();
-    let mut final_env = match env_manager.prepare_environment(
+    let mut final_env = match env_manager.prepare_environment_from_sources(
         &env_files,
+        &envoy_core::runtime::compiled_env_contents(bundles),
         None,
         Some(trace_var),
         Some(&mut trace_events),

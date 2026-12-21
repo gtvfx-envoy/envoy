@@ -64,6 +64,7 @@ fn names_every_item_envoy_utils_calls() {
     // Passing an item is enough to require that it can be named from outside this crate.
     fn uses<T>(_: T) {}
 
+    uses(envoy_core::compiled_stack::compile);
     uses(envoy_core::bundle_cache::resolve_bundle_cache_dir);
     uses(None::<envoy_core::bundle_cache::BundleCache>);
     uses(None::<envoy_core::bundle_cache::BundleMeta>);

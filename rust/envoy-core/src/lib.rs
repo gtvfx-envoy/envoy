@@ -24,6 +24,7 @@
 pub mod bundle_cache;
 pub mod bundle_store;
 pub mod commands;
+pub mod compiled_stack;
 pub mod config_crypto;
 pub mod discovery;
 pub mod environment;

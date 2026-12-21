@@ -218,13 +218,11 @@ pub fn contributing_roots(
 
     if let Ok(env_files) = collect_env_files(env_source, registry, Some(bundles)) {
         for env_file in env_files {
-            // Nested bundle roots are rare, but the deepest match is the owner.
-            let owner = bundles
-                .iter()
-                .filter(|bundle| env_file.starts_with(&bundle.root))
-                .max_by_key(|bundle| bundle.root.as_os_str().len());
+            let owner = BundleInfo::owner_of_path(bundles, &env_file);
             if let Some(owner) = owner {
-                roots.insert(owner.root.clone());
+                if owner.env_file_needs_bundle(&env_file) {
+                    roots.insert(owner.root.clone());
+                }
             }
         }
     }
@@ -263,7 +261,11 @@ pub fn cache_bundles(
 fn published_roots(bundles: &[BundleInfo], needed: &HashSet<PathBuf>) -> HashSet<PathBuf> {
     bundles
         .iter()
-        .filter(|bundle| needed.contains(&bundle.root) && is_published_bundle(&bundle.root))
+        .filter(|bundle| {
+            needed.contains(&bundle.root)
+                && !bundle.is_metadata_only()
+                && is_published_bundle(&bundle.root)
+        })
         .map(|bundle| bundle.root.clone())
         .collect()
 }
@@ -398,11 +400,7 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
             }
             hold(ensured.lease);
             Offered {
-                bundle: BundleInfo::new(
-                    ensured.path,
-                    bundle.name.clone(),
-                    bundle.namespace.clone(),
-                ),
+                bundle: bundle.at_root(ensured.path),
                 label,
                 result: Ok(ensured.outcome),
             }
@@ -466,8 +464,7 @@ pub struct WarmReport {
     pub filled_bytes: u64,
     /// Bundles that were already in the store.
     pub already_cached: usize,
-    /// Bundles the store could not take, with why. They still run from where
-    /// they are.
+    /// Bundles the store could not take, with why.
     pub failed: Vec<(String, String)>,
     /// Bundles that are never cached, such as checkouts, with why.
     pub not_cacheable: Vec<(String, String)>,
@@ -479,6 +476,28 @@ pub struct WarmReport {
 /// finds everything already local.
 pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> WarmReport {
     let offers = in_parallel(bundles.to_vec(), PARALLEL_FILLS, |bundle| {
+        if bundle.is_metadata_only() {
+            let version = Bundle::from_info(bundle.clone()).version();
+            let bndlid = bundle.bndlid();
+            let source = crate::compiled_stack::identity(&bundle);
+            return match source {
+                Ok(Some((id, source_version))) if id == bndlid && source_version == version => {
+                    Ok(offer(bundle, store, observer))
+                }
+                source => {
+                    let reason = match source {
+                        Ok(None) => "Bundle source unavailable or published marker missing".into(),
+                        Ok(Some(_)) => "Bundle source identity or version changed".into(),
+                        Err(error) => format!("Bundle source unavailable or invalid: {error}"),
+                    };
+                    Ok(Offered {
+                        bundle,
+                        label: format!("{bndlid}@{version}"),
+                        result: Err(Stay::Failed(reason)),
+                    })
+                }
+            };
+        }
         if is_published_bundle(&bundle.root) {
             Ok(offer(bundle, store, observer))
         } else {
@@ -507,6 +526,24 @@ pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> W
     }
 
     report
+}
+
+/// Published snapshot entries omitted from the recovered Bundle list.
+pub fn missing_published_snapshot_bundles(
+    unavailable: &[String],
+    bundles: &[BundleInfo],
+) -> Vec<String> {
+    unavailable
+        .iter()
+        .filter(|label| {
+            label.rsplit_once('@').is_some_and(|(id, version)| {
+                !bundles.iter().any(|bundle| {
+                    bundle.bndlid() == id && Bundle::from_info(bundle.clone()).version() == version
+                })
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// How a bundle stands with the store, for `--diagnose` and `envoy cache`.
@@ -994,6 +1031,515 @@ mod tests {
     }
 
     #[test]
+    fn compiled_static_environment_does_not_require_its_owner_in_the_cache() {
+        let temp = tempdir().expect("tempdir is created");
+        let mut bundles = studio(temp.path());
+        bundles[1].set_compiled_env(HashMap::from([(
+            "global_env.json".to_string(),
+            r#"{"PROJECT":"studio"}"#.to_string(),
+        )]));
+        bundles[2].set_compiled_env(HashMap::from([(
+            "tool_env.json".to_string(),
+            r#"{"LIBRARY":"${__BUNDLE__}/lib"}"#.to_string(),
+        )]));
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+
+        let needed = contributing_roots(&registry, "run", None, &bundles);
+
+        assert!(needed.contains(&bundles[0].root), "command owner");
+        assert!(!needed.contains(&bundles[1].root), "compiled static global");
+        assert!(
+            needed.contains(&bundles[2].root),
+            "bundle path is referenced"
+        );
+        assert!(!needed.contains(&bundles[3].root), "unrelated bundle");
+    }
+
+    #[test]
+    fn compiled_file_scoped_variables_keep_their_bundle_in_the_cache() {
+        let temp = tempdir().expect("tempdir is created");
+        let mut bundles = studio(temp.path());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        for token in [
+            "__BUNDLE__",
+            "__BUNDLE_ENV__",
+            "__BUNDLE_NAME__",
+            "__FILE__",
+        ] {
+            bundles[1].set_compiled_env(HashMap::from([(
+                "global_env.json".to_string(),
+                format!(r#"{{"PATH_VALUE":"${{{token}}}"}}"#),
+            )]));
+            let needed = contributing_roots(&registry, "run", None, &bundles);
+            assert!(needed.contains(&bundles[1].root), "{token}");
+        }
+    }
+
+    #[test]
+    fn compiled_unicode_escaped_placeholders_keep_their_bundle_in_the_cache() {
+        let temp = tempdir().expect("tempdir is created");
+        let mut bundles = studio(temp.path());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        for contents in [
+            r#"{"PATH_VALUE":"${\u005f\u005fBUNDLE\u005f\u005f}/lib"}"#,
+            r#"{"PATH_VALUE":"${__BUNDLE\u005fENV__}/lib"}"#,
+            r#"{"PATH_VALUE":"${__BUNDLE\u005fNAME__}"}"#,
+            r#"{"PATH_VALUE":"${\u005f_FILE__}"}"#,
+            r#"[["PATH_VALUE", "static"], ["PATH_VALUE", "${\u005f\u005fBUNDLE__}"]]"#,
+        ] {
+            bundles[1].set_compiled_env(HashMap::from([(
+                "global_env.json".to_string(),
+                contents.to_string(),
+            )]));
+            let needed = contributing_roots(&registry, "run", None, &bundles);
+            assert!(needed.contains(&bundles[1].root), "{contents}");
+        }
+    }
+
+    #[test]
+    fn compiled_commands_remain_available_when_the_source_file_is_missing() {
+        let temp = tempdir().expect("tempdir is created");
+        let mut bundles = studio(temp.path());
+        let path = bundles[0].envoy_env().join("commands.json");
+        let commands = fs::read_to_string(&path).expect("command definitions");
+        bundles[0].set_compiled_env(HashMap::from([("commands.json".to_string(), commands)]));
+        fs::remove_file(path).expect("remove original commands");
+
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        assert!(registry.get("run").is_some());
+    }
+
+    #[test]
+    fn compiled_environment_survives_cache_root_substitution() {
+        let temp = tempdir().expect("tempdir is created");
+        let mut bundles = studio(temp.path());
+        let global = r#"{"PROJECT":"studio"}"#;
+        let lib = r#"{"LIBRARY":"${__BUNDLE__}/lib"}"#;
+        fs::write(bundles[1].envoy_env().join("global_env.json"), global)
+            .expect("global environment");
+        fs::write(bundles[2].envoy_env().join("tool_env.json"), lib).expect("tool environment");
+        bundles[1].set_compiled_env(HashMap::from([(
+            "global_env.json".to_string(),
+            global.to_string(),
+        )]));
+        bundles[2].set_compiled_env(HashMap::from([(
+            "tool_env.json".to_string(),
+            lib.to_string(),
+        )]));
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            ..settings(&[])
+        };
+        let (registry, cached) =
+            cache_for_command(registry, Some(bundles.clone()), "run", None, &settings);
+        let cached = cached.expect("bundles");
+        assert_eq!(cached[1].root, bundles[1].root);
+        assert!(cached[2].root.starts_with(&settings.root));
+        fs::remove_file(bundles[1].envoy_env().join("global_env.json"))
+            .expect("remove original compiled file");
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&cached), false, None, None)
+                .expect("environment uses compiled contents");
+        assert_eq!(env.get("PROJECT").map(String::as_str), Some("studio"));
+        assert_eq!(
+            env.get("LIBRARY").map(PathBuf::from),
+            Some(cached[2].root.join("lib"))
+        );
+    }
+
+    #[test]
+    fn matching_compiled_stack_avoids_caching_static_environment_bundles() {
+        let temp = tempdir().expect("tempdir is created");
+        let bundles = studio(temp.path());
+        let stack_path = temp.path().join("studio.estack");
+        let entries = bundles
+            .iter()
+            .map(|bundle| {
+                format!(
+                    "  - path: '{}'\n",
+                    bundle.root.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        let source = format!("namespace: gt\nbundles:\n{entries}");
+        fs::write(&stack_path, &source).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile stack");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let stack = crate::stack::Stack::new(&stack_path).expect("stack loads");
+        let infos = stack.bundle_infos().expect("bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let needed = contributing_roots(&registry, "run", None, &infos);
+        assert!(needed.contains(&infos[0].root), "command owner");
+        assert!(!needed.contains(&infos[1].root), "compiled static global");
+        assert!(
+            !needed.contains(&infos[2].root),
+            "compiled static command environment"
+        );
+
+        let checkout = temp.path().join("checkout");
+        fs::create_dir_all(checkout.join(".envoy")).expect("checkout");
+        let (overridden, problems) =
+            crate::runtime::apply_bundle_overrides(infos, &[("gt:tool".to_string(), checkout)]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(
+            overridden
+                .iter()
+                .all(|bundle| bundle.compiled_env().is_empty()),
+            "an override returns the entire Stack to live metadata"
+        );
+
+        fs::write(&stack_path, format!("{source}# changed\n")).expect("change stack");
+        let stale = crate::stack::Stack::new(&stack_path).expect("changed stack loads");
+        let infos = stale.bundle_infos().expect("live bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let needed = contributing_roots(&registry, "run", None, &infos);
+        assert!(needed.contains(&infos[1].root), "stale sidecar falls back");
+        assert!(needed.contains(&infos[2].root), "stale sidecar falls back");
+    }
+
+    #[test]
+    fn compiled_static_environment_is_available_from_snapshot_offline() {
+        let temp = tempdir().expect("tempdir is created");
+        let share = temp.path().join("share");
+        fs::create_dir(&share).expect("share");
+        let bundles = studio(&share);
+        fs::write(
+            bundles[1].envoy_env().join("global_env.json"),
+            r#"{"PROJECT":"studio"}"#,
+        )
+        .expect("global environment");
+        let stack_path = share.join("studio.estack");
+        let entries = bundles
+            .iter()
+            .map(|bundle| {
+                format!(
+                    "  - path: '{}'\n",
+                    bundle.root.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        fs::write(&stack_path, format!("namespace: gt\nbundles:\n{entries}")).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            ..settings(&[])
+        };
+        let selector = stack_path.to_string_lossy().to_string();
+        let stack =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("stack");
+        let infos = stack.bundle_infos().expect("bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        stack.save_snapshot(&settings.root).expect("snapshot");
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let cached = cached.expect("cached bundles");
+        assert!(cached[0].root.starts_with(&settings.root), "command cached");
+        assert_eq!(
+            fs::canonicalize(&cached[1].root).unwrap(),
+            fs::canonicalize(&bundles[1].root).unwrap(),
+            "static global not cached"
+        );
+        assert_eq!(
+            fs::canonicalize(&cached[2].root).unwrap(),
+            fs::canonicalize(&bundles[2].root).unwrap(),
+            "static command env not cached"
+        );
+
+        fs::rename(&share, temp.path().join("offline")).expect("simulate unavailable share");
+        let offline =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("snapshot");
+        let infos = offline.bundle_infos().expect("offline bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&infos), false, None, None)
+                .expect("compiled global survives offline");
+        assert_eq!(env.get("PROJECT").map(String::as_str), Some("studio"));
+    }
+
+    #[test]
+    fn compiled_escaped_bundle_path_is_cached_and_available_offline() {
+        let temp = tempdir().expect("tempdir is created");
+        let share = temp.path().join("share");
+        fs::create_dir(&share).expect("share");
+        let bundles = studio(&share);
+        fs::write(
+            bundles[1].envoy_env().join("global_env.json"),
+            r#"{"PROJECT_ROOT":"${\u005f\u005fBUNDLE\u005f\u005f}/lib"}"#,
+        )
+        .expect("global environment");
+        let stack_path = share.join("studio.estack");
+        let entries = bundles
+            .iter()
+            .map(|bundle| {
+                format!(
+                    "  - path: '{}'\n",
+                    bundle.root.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        fs::write(&stack_path, format!("namespace: gt\nbundles:\n{entries}")).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            ..settings(&[])
+        };
+        let selector = stack_path.to_string_lossy().to_string();
+        let stack =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("stack");
+        let infos = stack.bundle_infos().expect("bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        stack.save_snapshot(&settings.root).expect("snapshot");
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let cached = cached.expect("cached bundles");
+        assert!(cached[1].root.starts_with(&settings.root));
+
+        fs::rename(&share, temp.path().join("offline")).expect("simulate unavailable share");
+        let offline =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("snapshot");
+        let infos = offline.bundle_infos().expect("offline bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&infos), false, None, None)
+                .expect("escaped bundle path resolves offline");
+        assert_eq!(
+            env.get("PROJECT_ROOT").map(PathBuf::from),
+            Some(cached[1].root.join("lib"))
+        );
+    }
+
+    #[test]
+    fn offline_nested_checkout_uses_its_own_environment() {
+        let temp = tempdir().expect("tempdir is created");
+        let stack_share = temp.path().join("stack-share");
+        fs::create_dir(&stack_share).expect("stack share");
+        let parent = temp.path().join("published").join("1.0.0");
+        let checkout = parent.join("checkout");
+        fs::create_dir_all(parent.join(".envoy")).expect("parent environment");
+        fs::create_dir_all(checkout.join(".envoy")).expect("checkout environment");
+        fs::write(
+            parent.join(".bundle"),
+            r#"{"bndlid":"gt:parent","version":"1.0.0"}"#,
+        )
+        .expect("parent marker");
+        fs::write(
+            parent.join(".envoy").join("global_env.json"),
+            r#"{"PARENT":"compiled"}"#,
+        )
+        .expect("parent environment");
+        fs::write(
+            checkout.join(".envoy").join("commands.json"),
+            r#"{"run":{"environment":["local_env.json"],"alias":["run"]}}"#,
+        )
+        .expect("checkout command");
+        fs::write(
+            checkout.join(".envoy").join("global_env.json"),
+            r#"{"LOCAL_GLOBAL":"live"}"#,
+        )
+        .expect("checkout global");
+        fs::write(
+            checkout.join(".envoy").join("local_env.json"),
+            r#"{"LOCAL_COMMAND":"live"}"#,
+        )
+        .expect("checkout command environment");
+        let stack_path = stack_share.join("studio.estack");
+        let entries = [&parent, &checkout]
+            .iter()
+            .map(|path| {
+                format!(
+                    "  - path: '{}'\n",
+                    path.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        fs::write(&stack_path, format!("namespace: gt\nbundles:\n{entries}")).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let cache = temp.path().join("store");
+        let selector = stack_path.to_string_lossy().to_string();
+        let stack = crate::stack::Stack::from_selector(&selector, Some(&cache)).expect("stack");
+        stack.save_snapshot(&cache).expect("snapshot");
+        fs::rename(&stack_share, temp.path().join("offline")).expect("disconnect stack share");
+
+        let offline =
+            crate::stack::Stack::from_selector(&selector, Some(&cache)).expect("snapshot");
+        let infos = offline.bundle_infos().expect("offline bundle infos");
+        assert!(infos[0].is_metadata_only());
+        assert!(!infos[1].is_metadata_only());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&infos), false, None, None)
+                .expect("available nested checkout environment");
+        assert_eq!(env.get("PARENT").map(String::as_str), Some("compiled"));
+        assert_eq!(env.get("LOCAL_GLOBAL").map(String::as_str), Some("live"));
+        assert_eq!(env.get("LOCAL_COMMAND").map(String::as_str), Some("live"));
+    }
+
+    #[test]
+    fn offline_nested_metadata_only_bundle_still_requires_its_files() {
+        let temp = tempdir().expect("tempdir is created");
+        let root = temp.path().join("checkout");
+        fs::create_dir_all(root.join(".envoy")).expect("checkout environment");
+        fs::write(
+            root.join(".envoy").join("commands.json"),
+            r#"{"run":{"environment":[],"alias":["run"]}}"#,
+        )
+        .expect("checkout command");
+        let parent = BundleInfo::new(root.clone(), "checkout".into(), "gt".into());
+        let child = BundleInfo::from_compiled_snapshot(
+            root.join("nested"),
+            "published".into(),
+            "gt".into(),
+            "1.0.0".into(),
+            HashMap::from([(
+                "global_env.json".into(),
+                r#"{"PATH_VALUE":"${__BUNDLE__}/lib"}"#.into(),
+            )]),
+            vec!["global_env.json".into()],
+        );
+        let bundles = vec![parent, child];
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        let error =
+            crate::runtime::prepare_env("run", &registry, Some(&bundles), false, None, None)
+                .expect_err("the nested published Bundle is unavailable");
+        assert!(error.to_string().contains("gt:published"), "{error}");
+    }
+
+    #[test]
+    fn offline_mutable_command_does_not_skip_missing_published_environment() {
+        let temp = tempdir().expect("tempdir is created");
+        let share = temp.path().join("share");
+        fs::create_dir(&share).expect("share");
+        let bundles = studio(&share);
+        fs::write(
+            bundles[2].envoy_env().join("extra_env.json"),
+            r#"{"EXTRA":"required"}"#,
+        )
+        .expect("extra published environment");
+        let checkout = temp.path().join("checkout");
+        fs::create_dir_all(checkout.join(".envoy")).expect("checkout");
+        fs::write(
+            checkout.join(".envoy").join("commands.json"),
+            r#"{"later":{"environment":["extra_env.json"],"alias":["later"]}}"#,
+        )
+        .expect("mutable command");
+        let stack_path = share.join("studio.estack");
+        let mut paths: Vec<_> = bundles.iter().map(|bundle| bundle.root.clone()).collect();
+        paths.push(checkout);
+        let entries = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "  - path: '{}'\n",
+                    path.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        fs::write(&stack_path, format!("namespace: gt\nbundles:\n{entries}")).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            ..settings(&[])
+        };
+        let selector = stack_path.to_string_lossy().to_string();
+        let stack =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("stack");
+        let infos = stack.bundle_infos().expect("bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        stack.save_snapshot(&settings.root).expect("snapshot");
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let cached = cached.expect("cached bundles");
+        assert_eq!(
+            fs::canonicalize(&cached[2].root).unwrap(),
+            fs::canonicalize(&bundles[2].root).unwrap(),
+            "extra env owner not cached"
+        );
+        fs::rename(&share, temp.path().join("offline")).expect("simulate unavailable share");
+
+        let offline =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("snapshot");
+        let infos = offline.bundle_infos().expect("offline bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let store = Store::open_existing(&settings.root)
+            .expect("store opens")
+            .expect("store exists");
+        let report = warm_command(
+            &registry,
+            &infos,
+            "later",
+            None,
+            &store,
+            &envoy_store::Quiet,
+        );
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|(label, _)| label == "ext:lib@2.0.0"),
+            "{report:?}"
+        );
+        let error =
+            crate::runtime::prepare_env("later", &registry, Some(&infos), false, None, None)
+                .expect_err("missing published environment must not be skipped");
+        assert!(error.to_string().contains("unavailable"), "{error}");
+    }
+
+    #[test]
+    fn metadata_only_command_owner_cannot_run_without_its_bundle() {
+        let temp = tempdir().expect("tempdir is created");
+        let contents = HashMap::from([(
+            "commands.json".to_string(),
+            r#"{"missing":{"environment":[],"alias":["missing"]}}"#.to_string(),
+        )]);
+        let bundle = BundleInfo::from_compiled_snapshot(
+            temp.path().join("unavailable"),
+            "tool".to_string(),
+            "gt".to_string(),
+            "1.0.0".to_string(),
+            contents,
+            vec!["commands.json".to_string()],
+        );
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(std::slice::from_ref(&bundle));
+        let error = crate::runtime::prepare_env(
+            "missing",
+            &registry,
+            Some(std::slice::from_ref(&bundle)),
+            false,
+            None,
+            None,
+        )
+        .expect_err("metadata alone must not make an unavailable command runnable");
+        assert!(error.to_string().contains("unavailable"), "{error}");
+
+        let (_, problems) = crate::runtime::apply_bundle_overrides(
+            vec![bundle],
+            &[("gt:tool".to_string(), temp.path().join("checkout"))],
+        );
+        assert!(matches!(
+            problems.as_slice(),
+            [crate::runtime::BundleOverrideProblem::OfflineCompiled { .. }]
+        ));
+    }
+
+    #[test]
     fn needed_published_bundles_run_from_the_store_and_the_rest_stay_put() {
         let temp = tempdir().expect("tempdir is created");
         let bundles = studio(temp.path());
@@ -1204,6 +1750,62 @@ server:/export /home nfs4 rw 0 0
         let second = warm(&bundles, &store, &envoy_store::Quiet);
         assert!(second.filled.is_empty(), "everything is already local");
         assert_eq!(second.already_cached, 4);
+    }
+
+    #[test]
+    fn warm_revalidates_the_source_of_metadata_only_bundles() {
+        let temp = tempdir().expect("tempdir is created");
+        let source = published(temp.path(), "gt", "tool", "1.0.0");
+        let remembered = BundleInfo::from_compiled_snapshot(
+            source.root.clone(),
+            "tool".into(),
+            "gt".into(),
+            "1.0.0".into(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        let store = Store::open(temp.path().join("store")).expect("store opens");
+        let report = warm(
+            std::slice::from_ref(&remembered),
+            &store,
+            &envoy_store::Quiet,
+        );
+        assert_eq!(report.filled, vec!["gt:tool@1.0.0"]);
+        assert!(report.failed.is_empty());
+
+        fs::write(
+            source.root.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"2.0.0"}"#,
+        )
+        .expect("change source version");
+        let other_store = Store::open(temp.path().join("other-store")).expect("store opens");
+        let report = warm(&[remembered], &other_store, &envoy_store::Quiet);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "gt:tool@1.0.0");
+        assert!(report.failed[0].1.contains("identity or version changed"));
+        assert!(report.filled.is_empty());
+    }
+
+    #[test]
+    fn missing_snapshot_entries_only_include_omitted_published_versions() {
+        let temp = tempdir().expect("tempdir is created");
+        let bundle = BundleInfo::from_compiled_snapshot(
+            temp.path().join("tool"),
+            "tool".into(),
+            "gt".into(),
+            "1.0.0".into(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        let unavailable = vec![
+            "gt:tool@1.0.0".into(),
+            "gt:tool@2.0.0".into(),
+            "gt:checkout".into(),
+        ];
+        assert_eq!(
+            missing_published_snapshot_bundles(&unavailable, &[bundle]),
+            vec!["gt:tool@2.0.0"]
+        );
     }
 
     /// Holds every fill at its start until `wanted` fills have started, so a
