@@ -40,7 +40,7 @@ def testGlobalsVscodeWrapperWritesLocalStack(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     sys.path.insert(0, str(globals_py))
     try:
-        from gt.vscode.wrapper import _wrapper
+        from gtvfx.vscode.wrapper import _wrapper
     finally:
         sys.path.remove(str(globals_py))
 
@@ -85,7 +85,7 @@ def testGlobalsVscodeWrapperLaunchInjectsStack(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     sys.path.insert(0, str(globals_py))
     try:
-        from gt.vscode.wrapper import _wrapper
+        from gtvfx.vscode.wrapper import _wrapper
     finally:
         sys.path.remove(str(globals_py))
 
@@ -133,8 +133,8 @@ def test_devtools_cleanup_branches_spawn_kwargs_are_a_pre_existing_bug():
     raises ``TypeError`` in *both* implementations -- a pre-existing bug in
     the consumer script, confirmed unrelated to and unaffected by this
     migration. Full end-to-end execution of ``cleanup_branches.py`` isn't
-    otherwise possible in this checkout: it imports ``gt.gitutils`` and
-    ``gt.repl``, neither of which exist in this repository.
+    otherwise possible in this checkout: it imports ``gtvfx.gitutils`` and
+    ``gtvfx.repl``, neither of which exist in this repository.
     """
     with pytest.raises(TypeError):
         envoy.proc.spawn(
@@ -147,13 +147,13 @@ def test_devtools_cleanup_branches_spawn_kwargs_are_a_pre_existing_bug():
 
 
 def test_krita_wrapper_spawn_stream_pattern(tmp_path):
-    """``gt/krita/wrapper/py/gt/krita/wrapper/__main__.py``'s real pattern:
+    """``gt/krita/wrapper/py/gtvfx/krita/wrapper/__main__.py``'s real pattern:
     ``envoy.proc.spawn(cmd, env_override=..., stdout=PIPE, stderr=PIPE,
     creationflags=0)``, then streaming ``.stdout``/``.stderr`` line-by-line
     and checking ``.wait()``/``.returncode``.
 
-    Full standalone import of ``gt.krita.wrapper`` isn't feasible in this
-    checkout: ``_initialize.py`` imports ``gt.pycore``, which doesn't exist
+    Full standalone import of ``gtvfx.krita.wrapper`` isn't feasible in this
+    checkout: ``_initialize.py`` imports ``gtvfx.pycore``, which doesn't exist
     here (unrelated to this migration) -- so this test reproduces the exact
     ``envoy.proc`` call pattern directly instead of importing the package.
     """
@@ -201,14 +201,14 @@ def test_krita_wrapper_spawn_stream_pattern(tmp_path):
 
 
 def test_unreal_wrapper_environment_build_then_spawn_pattern(tmp_path):
-    """``gt/unreal/wrapper/py/gt/unreal/wrapper/__main__.py``'s real pattern:
+    """``gt/unreal/wrapper/py/gtvfx/unreal/wrapper/__main__.py``'s real pattern:
     ``envoy.proc.Environment(cmd, env_override=...)`` then ``.build()``
     (inspected before launch) followed by ``.spawn(args, stdout=PIPE,
     stderr=PIPE, creationflags=0)`` reusing the already-built environment,
     then ``.wait()``/``.returncode``.
 
-    Full standalone import of ``gt.unreal.wrapper`` isn't feasible in this
-    checkout: ``_initialize.py`` imports ``gt.winreg``/``gt.win32``, neither
+    Full standalone import of ``gtvfx.unreal.wrapper`` isn't feasible in this
+    checkout: ``_initialize.py`` imports ``gtvfx.winreg``/``gtvfx.win32``, neither
     of which exist here (unrelated to this migration) -- so this test
     reproduces the exact ``envoy.proc`` call pattern directly instead.
     """
