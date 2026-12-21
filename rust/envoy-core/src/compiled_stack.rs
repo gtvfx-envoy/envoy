@@ -416,6 +416,12 @@ pub fn compile(stack_path: &Path) -> Result<Vec<u8>> {
     let mut selected = BTreeSet::new();
     selected.insert("global_env.json".to_string());
     for (entry, info) in entries.iter().zip(&bundle_infos) {
+        if entry.bundle.version() == BUNDLE_DEV {
+            return Err(invalid(format!(
+                "Bundle {}@{BUNDLE_DEV} is mutable; publish the Stack with --no-compile",
+                info.bndlid()
+            )));
+        }
         let Some((bndlid, version)) = identity(info)? else {
             bundles.push(CompiledBundle::Live);
             continue;
@@ -853,6 +859,12 @@ mod tests {
             r#"{"bndlid":"gt:alpha","version":"dev"}"#,
         )
         .unwrap();
+        let error = compile(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("mutable") && error.contains("--no-compile"),
+            "{error}"
+        );
+        fs::write(bundle.join(".bundle"), r#"{"version":"dev"}"#).unwrap();
         let error = compile(&path).unwrap_err().to_string();
         assert!(
             error.contains("mutable") && error.contains("--no-compile"),
