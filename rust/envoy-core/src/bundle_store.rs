@@ -218,11 +218,7 @@ pub fn contributing_roots(
 
     if let Ok(env_files) = collect_env_files(env_source, registry, Some(bundles)) {
         for env_file in env_files {
-            // Nested bundle roots are rare, but the deepest match is the owner.
-            let owner = bundles
-                .iter()
-                .filter(|bundle| env_file.starts_with(&bundle.root))
-                .max_by_key(|bundle| bundle.root.as_os_str().len());
+            let owner = BundleInfo::owner_of_path(bundles, &env_file);
             if let Some(owner) = owner {
                 if owner.env_file_needs_bundle(&env_file) {
                     roots.insert(owner.root.clone());
@@ -1283,6 +1279,105 @@ mod tests {
             env.get("PROJECT_ROOT").map(PathBuf::from),
             Some(cached[1].root.join("lib"))
         );
+    }
+
+    #[test]
+    fn offline_nested_checkout_uses_its_own_environment() {
+        let temp = tempdir().expect("tempdir is created");
+        let stack_share = temp.path().join("stack-share");
+        fs::create_dir(&stack_share).expect("stack share");
+        let parent = temp.path().join("published").join("1.0.0");
+        let checkout = parent.join("checkout");
+        fs::create_dir_all(parent.join(".envoy")).expect("parent environment");
+        fs::create_dir_all(checkout.join(".envoy")).expect("checkout environment");
+        fs::write(
+            parent.join(".bundle"),
+            r#"{"bndlid":"gt:parent","version":"1.0.0"}"#,
+        )
+        .expect("parent marker");
+        fs::write(
+            parent.join(".envoy").join("global_env.json"),
+            r#"{"PARENT":"compiled"}"#,
+        )
+        .expect("parent environment");
+        fs::write(
+            checkout.join(".envoy").join("commands.json"),
+            r#"{"run":{"environment":["local_env.json"],"alias":["run"]}}"#,
+        )
+        .expect("checkout command");
+        fs::write(
+            checkout.join(".envoy").join("global_env.json"),
+            r#"{"LOCAL_GLOBAL":"live"}"#,
+        )
+        .expect("checkout global");
+        fs::write(
+            checkout.join(".envoy").join("local_env.json"),
+            r#"{"LOCAL_COMMAND":"live"}"#,
+        )
+        .expect("checkout command environment");
+        let stack_path = stack_share.join("studio.estack");
+        let entries = [&parent, &checkout]
+            .iter()
+            .map(|path| {
+                format!(
+                    "  - path: '{}'\n",
+                    path.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        fs::write(&stack_path, format!("namespace: gt\nbundles:\n{entries}")).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let cache = temp.path().join("store");
+        let selector = stack_path.to_string_lossy().to_string();
+        let stack = crate::stack::Stack::from_selector(&selector, Some(&cache)).expect("stack");
+        stack.save_snapshot(&cache).expect("snapshot");
+        fs::rename(&stack_share, temp.path().join("offline")).expect("disconnect stack share");
+
+        let offline =
+            crate::stack::Stack::from_selector(&selector, Some(&cache)).expect("snapshot");
+        let infos = offline.bundle_infos().expect("offline bundle infos");
+        assert!(infos[0].is_metadata_only());
+        assert!(!infos[1].is_metadata_only());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&infos), false, None, None)
+                .expect("available nested checkout environment");
+        assert_eq!(env.get("PARENT").map(String::as_str), Some("compiled"));
+        assert_eq!(env.get("LOCAL_GLOBAL").map(String::as_str), Some("live"));
+        assert_eq!(env.get("LOCAL_COMMAND").map(String::as_str), Some("live"));
+    }
+
+    #[test]
+    fn offline_nested_metadata_only_bundle_still_requires_its_files() {
+        let temp = tempdir().expect("tempdir is created");
+        let root = temp.path().join("checkout");
+        fs::create_dir_all(root.join(".envoy")).expect("checkout environment");
+        fs::write(
+            root.join(".envoy").join("commands.json"),
+            r#"{"run":{"environment":[],"alias":["run"]}}"#,
+        )
+        .expect("checkout command");
+        let parent = BundleInfo::new(root.clone(), "checkout".into(), "gt".into());
+        let child = BundleInfo::from_compiled_snapshot(
+            root.join("nested"),
+            "published".into(),
+            "gt".into(),
+            "1.0.0".into(),
+            HashMap::from([(
+                "global_env.json".into(),
+                r#"{"PATH_VALUE":"${__BUNDLE__}/lib"}"#.into(),
+            )]),
+            vec!["global_env.json".into()],
+        );
+        let bundles = vec![parent, child];
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        let error =
+            crate::runtime::prepare_env("run", &registry, Some(&bundles), false, None, None)
+                .expect_err("the nested published Bundle is unavailable");
+        assert!(error.to_string().contains("gt:published"), "{error}");
     }
 
     #[test]

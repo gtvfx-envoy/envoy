@@ -696,10 +696,8 @@ pub fn prepare_env(
     let env_files = collect_env_files(env_source, registry, bundles)?;
     for path in &env_files {
         if let Some(owner) = bundles
-            .into_iter()
-            .flatten()
-            .filter(|bundle| bundle.is_metadata_only() && path.starts_with(&bundle.root))
-            .max_by_key(|bundle| bundle.root.as_os_str().len())
+            .and_then(|bundles| BundleInfo::owner_of_path(bundles, path))
+            .filter(|bundle| bundle.is_metadata_only())
         {
             if owner.env_file_needs_bundle(path) {
                 return Err(EnvoyError::EnvironmentBuild(format!(

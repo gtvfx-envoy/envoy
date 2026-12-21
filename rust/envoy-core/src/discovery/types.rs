@@ -51,6 +51,13 @@ impl BundleInfo {
         format!("{}:{}", self.namespace, self.name)
     }
 
+    pub(crate) fn owner_of_path<'a>(bundles: &'a [Self], path: &Path) -> Option<&'a Self> {
+        bundles
+            .iter()
+            .filter(|bundle| path.starts_with(&bundle.root))
+            .max_by_key(|bundle| bundle.root.as_os_str().len())
+    }
+
     /// Return the `.envoy/` directory for this bundle.
     pub fn envoy_env(&self) -> &Path {
         &self.envoy_env
