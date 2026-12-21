@@ -14,8 +14,8 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -293,9 +293,26 @@ pub fn save(root: &Path, selector: &Selector, snapshot: &Snapshot) -> io::Result
     let temporary = temporary_for(&path);
 
     let text = serde_json::to_string_pretty(snapshot).map_err(io::Error::other)?;
-    fs::write(&temporary, text)?;
+    write_temporary(&temporary, text.as_bytes())?;
     if let Err(error) = fs::rename(&temporary, &path) {
         let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_temporary(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    if let Err(error) = file.write_all(contents) {
+        drop(file);
+        let _ = fs::remove_file(path);
         return Err(error);
     }
     Ok(())
@@ -491,6 +508,39 @@ mod tests {
                 "{temporary:?} must not look like a snapshot to `remembered`"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_and_replaced_snapshots_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().expect("tempdir is created");
+        let temporary = root.path().join("temporary");
+        write_temporary(&temporary, b"private").expect("temporary snapshot");
+        assert_eq!(
+            fs::metadata(&temporary).unwrap().permissions().mode() & 0o077,
+            0
+        );
+
+        let selector = Selector::Name("studio".to_string());
+        save(root.path(), &selector, &snapshot_of(&selector)).expect("first save");
+        let path = path_for(root.path(), &selector);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        save(root.path(), &selector, &snapshot_of(&selector)).expect("replace snapshot");
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn temporary_snapshot_does_not_overwrite_existing_file() {
+        let root = tempdir().expect("tempdir is created");
+        let path = root.path().join("temporary");
+        fs::write(&path, "original").unwrap();
+        assert_eq!(
+            write_temporary(&path, b"new").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original");
     }
 
     #[test]

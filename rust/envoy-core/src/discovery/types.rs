@@ -145,14 +145,16 @@ impl BundleInfo {
             .and_then(Path::to_str)
             .and_then(|name| self.compiled_env.get(name))
             .is_none_or(|contents| {
-                [
-                    "__BUNDLE__",
-                    "__BUNDLE_ENV__",
-                    "__BUNDLE_NAME__",
-                    "__FILE__",
-                ]
-                .iter()
-                .any(|token| contents.contains(token))
+                // Escapes can hide special-variable names without changing the raw text.
+                contents.contains("\\u")
+                    || [
+                        "__BUNDLE__",
+                        "__BUNDLE_ENV__",
+                        "__BUNDLE_NAME__",
+                        "__FILE__",
+                    ]
+                    .iter()
+                    .any(|token| contents.contains(token))
             })
     }
 

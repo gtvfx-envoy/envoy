@@ -1043,6 +1043,28 @@ mod tests {
     }
 
     #[test]
+    fn compiled_unicode_escaped_placeholders_keep_their_bundle_in_the_cache() {
+        let temp = tempdir().expect("tempdir is created");
+        let mut bundles = studio(temp.path());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&bundles);
+        for contents in [
+            r#"{"PATH_VALUE":"${\u005f\u005fBUNDLE\u005f\u005f}/lib"}"#,
+            r#"{"PATH_VALUE":"${__BUNDLE\u005fENV__}/lib"}"#,
+            r#"{"PATH_VALUE":"${__BUNDLE\u005fNAME__}"}"#,
+            r#"{"PATH_VALUE":"${\u005f_FILE__}"}"#,
+            r#"[["PATH_VALUE", "static"], ["PATH_VALUE", "${\u005f\u005fBUNDLE__}"]]"#,
+        ] {
+            bundles[1].set_compiled_env(HashMap::from([(
+                "global_env.json".to_string(),
+                contents.to_string(),
+            )]));
+            let needed = contributing_roots(&registry, "run", None, &bundles);
+            assert!(needed.contains(&bundles[1].root), "{contents}");
+        }
+    }
+
+    #[test]
     fn compiled_commands_remain_available_when_the_source_file_is_missing() {
         let temp = tempdir().expect("tempdir is created");
         let mut bundles = studio(temp.path());
@@ -1207,6 +1229,60 @@ mod tests {
             crate::runtime::prepare_env("run", &registry, Some(&infos), false, None, None)
                 .expect("compiled global survives offline");
         assert_eq!(env.get("PROJECT").map(String::as_str), Some("studio"));
+    }
+
+    #[test]
+    fn compiled_escaped_bundle_path_is_cached_and_available_offline() {
+        let temp = tempdir().expect("tempdir is created");
+        let share = temp.path().join("share");
+        fs::create_dir(&share).expect("share");
+        let bundles = studio(&share);
+        fs::write(
+            bundles[1].envoy_env().join("global_env.json"),
+            r#"{"PROJECT_ROOT":"${\u005f\u005fBUNDLE\u005f\u005f}/lib"}"#,
+        )
+        .expect("global environment");
+        let stack_path = share.join("studio.estack");
+        let entries = bundles
+            .iter()
+            .map(|bundle| {
+                format!(
+                    "  - path: '{}'\n",
+                    bundle.root.display().to_string().replace('\'', "''")
+                )
+            })
+            .collect::<String>();
+        fs::write(&stack_path, format!("namespace: gt\nbundles:\n{entries}")).expect("stack");
+        let compiled = crate::compiled_stack::compile(&stack_path).expect("compile");
+        fs::write(stack_path.with_extension("estackc"), compiled).expect("sidecar");
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            ..settings(&[])
+        };
+        let selector = stack_path.to_string_lossy().to_string();
+        let stack =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("stack");
+        let infos = stack.bundle_infos().expect("bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        stack.save_snapshot(&settings.root).expect("snapshot");
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let cached = cached.expect("cached bundles");
+        assert!(cached[1].root.starts_with(&settings.root));
+
+        fs::rename(&share, temp.path().join("offline")).expect("simulate unavailable share");
+        let offline =
+            crate::stack::Stack::from_selector(&selector, Some(&settings.root)).expect("snapshot");
+        let infos = offline.bundle_infos().expect("offline bundle infos");
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&infos), false, None, None)
+                .expect("escaped bundle path resolves offline");
+        assert_eq!(
+            env.get("PROJECT_ROOT").map(PathBuf::from),
+            Some(cached[1].root.join("lib"))
+        );
     }
 
     #[test]

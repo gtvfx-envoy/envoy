@@ -49,7 +49,9 @@ but a command still needs every Bundle whose actual files it uses.
 
 Compiled metadata can contain the same environment values as the published
 Bundles. Administrators must ensure the Stack publication location is not
-readable by people who should not read those values.
+readable by people who should not read those values. On Unix, snapshot files
+are created with owner-only access. On Windows, snapshot files inherit their
+cache directory's permissions; restrict that directory to authorized users.
 
 ## Where the cache lives
 
