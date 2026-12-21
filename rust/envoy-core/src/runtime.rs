@@ -26,7 +26,7 @@ use crate::bundle_cache::BundleCache;
 use crate::commands::{find_commands_file, CommandDefinition, CommandRegistry};
 use crate::discovery::{
     discover_bundles_auto_with, discover_bundles_from_roots, is_published_bundle, validate_bundle,
-    Bundle, BundleInfo, BUNDLE_CHECKOUT, BUNDLE_ENV_DIR,
+    Bundle, BundleInfo, BUNDLE_CHECKOUT, BUNDLE_DEV, BUNDLE_ENV_DIR,
 };
 use crate::environment::EnvironmentManager;
 use crate::error::{EnvoyError, Result};
@@ -241,7 +241,9 @@ pub fn resolve_cached_bundles(
 
     for bundle in bundles {
         // Never substitute a developer's own checkout for a cached copy.
-        if !is_published_bundle(&bundle.root) {
+        if !is_published_bundle(&bundle.root)
+            || Bundle::from_info(bundle.clone()).version() == BUNDLE_DEV
+        {
             resolved_bundles.push(bundle);
             continue;
         }
@@ -1395,6 +1397,26 @@ mod tests {
             "a checkout (dev) bundle must never be swapped for a cached copy, \
 even when a matching cache entry exists"
         );
+    }
+
+    #[test]
+    fn resolve_cached_bundles_never_substitutes_mutable_dev_publishes() {
+        let temp_dir = tempdir().expect("temporary directory");
+        let dev = create_published_bundle(
+            temp_dir.path(),
+            "gt",
+            "maya",
+            "dev",
+            &json!({"tool": {"environment": []}}),
+        );
+        let mut cache = BundleCache::new(temp_dir.path().join("cache")).unwrap();
+        let cached_source = temp_dir.path().join("cached_source");
+        fs::create_dir_all(&cached_source).unwrap();
+        fs::write(cached_source.join("marker.txt"), "old").unwrap();
+        cache.store(&dev.bndlid(), "1.0.0", &cached_source).unwrap();
+
+        let resolved = resolve_cached_bundles(vec![dev.clone()], Some(&mut cache), None);
+        assert_eq!(resolved[0].root, dev.root);
     }
 
     #[test]

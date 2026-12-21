@@ -22,7 +22,7 @@ pub use envoy_store::{
 use envoy_store::{EntryKey, Lease, Observer, Outcome, StoreError};
 
 use crate::commands::CommandRegistry;
-use crate::discovery::{is_published_bundle, Bundle, BundleInfo, BUNDLE_CHECKOUT};
+use crate::discovery::{is_published_bundle, Bundle, BundleInfo, BUNDLE_CHECKOUT, BUNDLE_DEV};
 use crate::runtime::collect_env_files;
 use crate::user_config::{config_root, UserConfig};
 
@@ -265,6 +265,7 @@ fn published_roots(bundles: &[BundleInfo], needed: &HashSet<PathBuf>) -> HashSet
             needed.contains(&bundle.root)
                 && !bundle.is_metadata_only()
                 && is_published_bundle(&bundle.root)
+                && Bundle::from_info((*bundle).clone()).version() != BUNDLE_DEV
         })
         .map(|bundle| bundle.root.clone())
         .collect()
@@ -336,6 +337,7 @@ where
 
 const NO_MARKER: &str = "it has no .bundle marker (a checkout or an unpublished bundle)";
 const NO_VERSION: &str = "its .bundle marker states no version";
+const MUTABLE_DEV: &str = "development Bundles are mutable and run from their source";
 
 fn cache_one(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> BundleInfo {
     offer(bundle, store, observer).bundle
@@ -372,6 +374,13 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
     let bndlid = bundle.bndlid();
 
     let version = Bundle::from_info(bundle.clone()).version();
+    if version == BUNDLE_DEV {
+        return Offered {
+            bundle,
+            label: format!("{bndlid}@{version}"),
+            result: Err(Stay::NotCacheable(MUTABLE_DEV.to_string())),
+        };
+    }
     if version == BUNDLE_CHECKOUT {
         tracing::debug!(bundle_id = %bndlid, "Not cached: {NO_VERSION}");
         return Offered {
@@ -566,6 +575,9 @@ pub fn standing(bundle: &BundleInfo, store: Option<&Store>) -> Standing {
         return Standing::NotCacheable(NO_MARKER.to_string());
     }
     let version = Bundle::from_info(bundle.clone()).version();
+    if version == BUNDLE_DEV {
+        return Standing::NotCacheable(MUTABLE_DEV.to_string());
+    }
     if version == BUNDLE_CHECKOUT {
         return Standing::NotCacheable(NO_VERSION.to_string());
     }
@@ -1750,6 +1762,51 @@ server:/export /home nfs4 rw 0 0
         let second = warm(&bundles, &store, &envoy_store::Quiet);
         assert!(second.filled.is_empty(), "everything is already local");
         assert_eq!(second.already_cached, 4);
+    }
+
+    #[test]
+    fn mutable_dev_bundle_uses_live_metadata_even_after_republication() {
+        let temp = tempdir().expect("tempdir is created");
+        let dev = published(temp.path(), "gt", "tool", "dev");
+        let commands = r#"{"run":{"environment":[],"alias":["tool"]}}"#;
+        fs::write(dev.envoy_env().join("commands.json"), commands).unwrap();
+        fs::write(
+            dev.envoy_env().join("global_env.json"),
+            r#"{"PROJECT":"old"}"#,
+        )
+        .unwrap();
+        let cache = temp.path().join("store");
+        let store = Store::open(&cache).unwrap();
+        let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        drop(store.ensure(&key, &dev.root, &envoy_store::Quiet).unwrap());
+        fs::write(
+            dev.envoy_env().join("global_env.json"),
+            r#"{"PROJECT":"new"}"#,
+        )
+        .unwrap();
+
+        let info = BundleInfo::new(dev.root.clone(), "tool".into(), "gt".into());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(std::slice::from_ref(&info));
+        let settings = CacheSettings {
+            root: cache,
+            ..settings(&[])
+        };
+        let (registry, bundles) =
+            cache_for_command(registry, Some(vec![info.clone()]), "run", None, &settings);
+        let bundles = bundles.unwrap();
+        assert_eq!(bundles[0].root, dev.root);
+        let (env, _) =
+            crate::runtime::prepare_env("run", &registry, Some(&bundles), false, None, None)
+                .expect("live dev environment");
+        assert_eq!(env.get("PROJECT").map(String::as_str), Some("new"));
+        let report = warm(std::slice::from_ref(&info), &store, &envoy_store::Quiet);
+        assert_eq!(report.not_cacheable[0].0, "gt:tool@dev");
+        assert!(report.failed.is_empty());
+        assert!(matches!(
+            standing(&info, Some(&store)),
+            Standing::NotCacheable(_)
+        ));
     }
 
     #[test]

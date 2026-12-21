@@ -275,6 +275,68 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
     assert!(stderr_text(&assert).contains("cannot apply bundle overrides"));
 }
 
+#[test]
+fn mutable_dev_publish_runs_updated_environment_without_caching() {
+    let scratch = ScratchDir::new("envoy_mutable_dev");
+    let root = scratch.path();
+    let dev = root.join("tool").join("dev");
+    let stable = root.join("globals").join("1.0");
+    for (bundle, id, version) in [(&dev, "gt:tool", "dev"), (&stable, "gt:globals", "1.0")] {
+        fs::create_dir_all(bundle.join(".envoy")).unwrap();
+        fs::write(
+            bundle.join(".bundle"),
+            format!(r#"{{"bndlid":"{id}","version":"{version}"}}"#),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    let alias =
+        env::var("ComSpec").unwrap_or_else(|_| String::from(r"C:\Windows\System32\cmd.exe"));
+    #[cfg(not(windows))]
+    let alias = String::from("/bin/sh");
+    #[cfg(windows)]
+    let args = ["/c", "echo", "%PROJECT%"];
+    #[cfg(not(windows))]
+    let args = ["-c", "printf '%s\\n' \"$PROJECT\"", ""];
+    fs::write(
+        dev.join(".envoy").join("commands.json"),
+        serde_json::json!({"run": {"environment": [], "alias": [alias]}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        stable.join(".envoy").join("global_env.json"),
+        r#"{"STABLE":"yes"}"#,
+    )
+    .unwrap();
+    let global = dev.join(".envoy").join("global_env.json");
+    let stack = root.join("studio.estack");
+    let paths = [&dev, &stable]
+        .iter()
+        .map(|path| {
+            format!(
+                "  - path: '{}'\n",
+                path.display().to_string().replace('\'', "''")
+            )
+        })
+        .collect::<String>();
+    fs::write(&stack, format!("bundles:\n{paths}")).unwrap();
+    for expected in ["old", "new"] {
+        fs::write(&global, format!(r#"{{"PROJECT":"{expected}"}}"#)).unwrap();
+        let assert = base_command()
+            .arg(format!("--stack={}", stack.display()))
+            .arg("run")
+            .args(args)
+            .env("ENVOY_CACHE", "on")
+            .env("ENVOY_CACHE_ROOT", root.join("cache"))
+            .env("ENVOY_CONFIG_ROOT", root.join("config"))
+            .assert()
+            .success();
+        assert_eq!(stdout_text(&assert).trim(), expected);
+    }
+    assert!(root.join("cache/bundles/gt/globals/1.0").is_dir());
+    assert!(!root.join("cache/bundles/gt/tool/dev").exists());
+}
+
 /// All JSON files dropped under `dir`, sorted by filename (chronological,
 /// since telemetry file-drop names are timestamp-prefixed).
 fn telemetry_files_in(dir: &Path) -> Vec<PathBuf> {

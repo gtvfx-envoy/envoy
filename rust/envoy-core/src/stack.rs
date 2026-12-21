@@ -798,6 +798,24 @@ fn snapshot_bundle(
 /// it is published, or itself when it is a checkout that is on disk.
 fn offline_bundle(saved: &SnapshotBundle, store: Option<&Store>) -> Option<Bundle> {
     let info = match &saved.version {
+        Some(version) if version == crate::discovery::BUNDLE_DEV => {
+            if !saved.path.join(BUNDLE_ENV_DIR).is_dir() {
+                return None;
+            }
+            let info = BundleInfo::new(
+                saved.path.clone(),
+                saved.name.clone(),
+                saved.namespace.clone(),
+            );
+            match crate::compiled_stack::identity(&info) {
+                Ok(Some((id, version)))
+                    if id == info.bndlid() && version == crate::discovery::BUNDLE_DEV =>
+                {
+                    info
+                }
+                _ => return None,
+            }
+        }
         Some(version) => {
             let metadata = saved.compiled_inventory.as_ref().filter(|inventory| {
                 inventory.len() <= 16_384
@@ -1710,6 +1728,52 @@ mod tests {
             third.save_snapshot(&studio.cache).expect("saves"),
             "changed"
         );
+    }
+
+    #[test]
+    fn offline_dev_snapshot_uses_live_source_and_ignores_old_cached_metadata() {
+        let temp = tempdir().expect("temporary directory");
+        let source = temp.path().join("dev-bundle");
+        fs::create_dir_all(source.join(".envoy")).unwrap();
+        fs::write(
+            source.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"dev"}"#,
+        )
+        .unwrap();
+        fs::write(
+            source.join(".envoy").join("global_env.json"),
+            r#"{"VALUE":"old"}"#,
+        )
+        .unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        drop(store.ensure(&key, &source, &Quiet).unwrap());
+        fs::write(
+            source.join(".envoy").join("global_env.json"),
+            r#"{"VALUE":"new"}"#,
+        )
+        .unwrap();
+        let saved = stack_snapshot::SnapshotBundle {
+            path: source.clone(),
+            namespace: "gt".into(),
+            name: "tool".into(),
+            version: Some("dev".into()),
+            metadata: Default::default(),
+            compiled_env: std::collections::HashMap::from([(
+                "global_env.json".into(),
+                r#"{"VALUE":"old"}"#.into(),
+            )]),
+            compiled_inventory: Some(vec!["global_env.json".into()]),
+        };
+        let live = super::offline_bundle(&saved, Some(&store)).expect("live dev Bundle");
+        assert_same_path(live.path(), &source);
+        assert!(live.refreshed_info().compiled_env().is_empty());
+        assert!(fs::read_to_string(live.envoy_env().join("global_env.json"))
+            .unwrap()
+            .contains("new"));
+
+        fs::rename(&source, temp.path().join("unavailable")).unwrap();
+        assert!(super::offline_bundle(&saved, Some(&store)).is_none());
     }
 
     #[test]
