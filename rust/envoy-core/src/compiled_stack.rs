@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::discovery::{bundle_identity, is_bndlid, BundleInfo, IdentitySource, BUNDLE_CHECKOUT};
+use crate::discovery::{
+    bundle_identity, is_bndlid, BundleInfo, IdentitySource, BUNDLE_CHECKOUT, BUNDLE_DEV,
+};
 use crate::error::{EnvoyError, Result};
 use crate::json_util::parse_json_with_comments;
 use crate::stack::Stack;
@@ -193,6 +195,19 @@ fn valid_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
+fn valid_compiled_bndlid(bndlid: &str) -> bool {
+    if is_bndlid(bndlid) {
+        return true;
+    }
+    // Older publishers encoded each hyphen as a colon; preserve the exact ID.
+    let Some((namespace, name)) = bndlid.split_once(':') else {
+        return false;
+    };
+    name.contains(':')
+        && name.split(':').all(|part| !part.is_empty())
+        && is_bndlid(&format!("{namespace}:{}", name.replace(':', "-")))
+}
+
 fn collect_environment(value: &Value, files: &mut BTreeSet<String>) -> Result<()> {
     let entries = value
         .as_array()
@@ -294,7 +309,10 @@ pub(crate) fn identity(bundle: &BundleInfo) -> Result<Option<(String, String)>> 
         .ok_or_else(|| invalid("published Bundle has no valid version"))?;
     let id = bundle_identity(&bundle.root);
     let bndlid = bundle.bndlid();
-    if id.source != IdentitySource::Marker || id.bndlid() != bndlid || !is_bndlid(&bndlid) {
+    if id.source != IdentitySource::Marker
+        || id.bndlid() != bndlid
+        || !valid_compiled_bndlid(&bndlid)
+    {
         return Err(invalid("published Bundle has no valid marker identity"));
     }
     Ok(Some((bndlid, version.to_owned())))
@@ -398,10 +416,21 @@ pub fn compile(stack_path: &Path) -> Result<Vec<u8>> {
     let mut selected = BTreeSet::new();
     selected.insert("global_env.json".to_string());
     for (entry, info) in entries.iter().zip(&bundle_infos) {
+        if entry.bundle.version() == BUNDLE_DEV {
+            return Err(invalid(format!(
+                "Bundle {}@{BUNDLE_DEV} is mutable; publish the Stack with --no-compile",
+                info.bndlid()
+            )));
+        }
         let Some((bndlid, version)) = identity(info)? else {
             bundles.push(CompiledBundle::Live);
             continue;
         };
+        if version == BUNDLE_DEV {
+            return Err(invalid(format!(
+                "Bundle {bndlid}@{BUNDLE_DEV} is mutable; publish the Stack with --no-compile"
+            )));
+        }
         let env_dir = entry.bundle.path().join(".envoy");
         let env_meta = fs::symlink_metadata(&env_dir).map_err(|source| EnvoyError::Io {
             path: env_dir,
@@ -524,7 +553,7 @@ pub fn decode(bytes: &[u8], stack_bytes: &[u8]) -> Result<DecodedStack> {
             ..
         } = bundle
         {
-            if !is_bndlid(bndlid) || !valid_version(version) {
+            if !valid_compiled_bndlid(bndlid) || !valid_version(version) || version == BUNDLE_DEV {
                 return Err(invalid("invalid published identity"));
             }
             if let Some(commands) = commands {
@@ -776,6 +805,71 @@ mod tests {
             data.env_file(0, "global_env.json"),
             Some(MetadataSource::Compiled(_))
         ));
+    }
+
+    #[test]
+    fn compiles_existing_multisegment_published_identity_without_rewriting_it() {
+        let fixture = Fixture::new();
+        let bundle = fixture.bundle("alpha", true);
+        fs::write(
+            bundle.join(".bundle"),
+            r#"{"bndlid":"gt:ext:python","version":"1.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            bundle.join(".envoy").join("commands.json"),
+            r#"{"run":{"environment":[]}}"#,
+        )
+        .unwrap();
+        let path = fixture.stack(&["alpha"]);
+        let bytes = compile(&path).expect("legacy identity compiles");
+        fs::write(path.with_extension("estackc"), &bytes).unwrap();
+        let infos = Stack::new(&path).unwrap().bundle_infos().unwrap();
+        assert_eq!(infos[0].bndlid(), "gt:ext:python");
+        let compiled = decode(&bytes, &fs::read(path).unwrap())
+            .unwrap()
+            .validate(&infos)
+            .unwrap();
+        assert!(matches!(
+            &compiled.bundles()[0],
+            CompiledBundle::Published { bndlid, .. } if bndlid == "gt:ext:python"
+        ));
+        fs::remove_file(bundle.join(".envoy").join("commands.json")).unwrap();
+        let mut registry = crate::commands::CommandRegistry::empty();
+        registry.load_from_bundles(&infos);
+        assert!(registry.get("run").is_some());
+        assert!(!valid_compiled_bndlid("gt:ext::python"));
+        assert!(!valid_compiled_bndlid("gt:ext:../python"));
+    }
+
+    #[test]
+    fn rejects_mutable_dev_metadata_in_compilation_and_existing_sidecars() {
+        let fixture = Fixture::new();
+        let bundle = fixture.bundle("alpha", true);
+        let path = fixture.stack(&["alpha"]);
+        let source = fs::read(&path).unwrap();
+        let mut old = decode(&compile(&path).unwrap(), &source).unwrap().0;
+        let CompiledBundle::Published { version, .. } = &mut old.bundles[0] else {
+            panic!("published");
+        };
+        *version = "dev".into();
+        assert!(decode(&encode(&old).unwrap(), &source).is_err());
+        fs::write(
+            bundle.join(".bundle"),
+            r#"{"bndlid":"gt:alpha","version":"dev"}"#,
+        )
+        .unwrap();
+        let error = compile(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("mutable") && error.contains("--no-compile"),
+            "{error}"
+        );
+        fs::write(bundle.join(".bundle"), r#"{"version":"dev"}"#).unwrap();
+        let error = compile(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("mutable") && error.contains("--no-compile"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Published bundles usually live on a network share. Reading a Python install or a Qt distribution over the network makes every start slow, and stops working when the share is unreachable. Envoy copies the bundles a command uses to local disk the first time it needs them, then runs from that copy. It also remembers the stack that ran, so that [a stack can start again when the share cannot be reached](#when-the-share-is-unreachable).
 
-Your own checkouts are never cached: a bundle without a `.bundle` marker always runs from where it is. A run that needs only such bundles copies nothing, and a stack made only of them does not even create the cache directory.
+Your own checkouts are never cached: a bundle without a `.bundle` marker always runs from where it is. Published Bundles with version `dev` are also never cached because they can be replaced in place. A run that needs only such bundles copies nothing.
 
 ## What happens on the first run
 
@@ -42,6 +42,15 @@ when that data does not refer to its Bundle or file path. References to
 `__BUNDLE__`, `__BUNDLE_ENV__`, `__BUNDLE_NAME__`, or `__FILE__` keep the
 owning Bundle in the cache selection. Checkout metadata remains live.
 Bundle overrides use the ordinary live metadata path.
+
+Development publishes with version `dev` are mutable. A Stack containing one
+must be published with `engit publish stack --no-compile`; its Bundle metadata
+is read from the source each time. Older sidecars containing `dev` metadata are
+ignored. A `dev` Bundle cannot run offline unless its source is reachable.
+
+Existing published IDs with additional colon-separated components are
+preserved in compiled metadata. The current Bundle cache cannot store those
+IDs, so their Bundles continue to run from their source locations.
 
 The sidecar matches the exact Stack file and the published Bundle identities
 and versions resolved on the machine. It assumes published Bundle versions

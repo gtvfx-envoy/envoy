@@ -32,6 +32,9 @@ const BUNDLE_ROOTS_VAR: &str = "ENVOY_BNDL_ROOTS";
 /// Version sentinel for a bundle that lives directly in a git checkout.
 pub const BUNDLE_CHECKOUT: &str = "checkout";
 
+/// Mutable development publishes cannot be treated as immutable cache entries.
+pub const BUNDLE_DEV: &str = "dev";
+
 /// Default namespace prefix for bundles.
 pub const BUNDLE_DEFAULT_NAMESPACE: &str = "gt";
 
