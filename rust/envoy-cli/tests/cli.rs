@@ -111,6 +111,7 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
         ("tool", command.as_str()),
         ("settings", r#"{"PROJECT":"studio"}"#),
         ("library", r#"{"LIBRARY":"${__BUNDLE__}/lib"}"#),
+        ("extra", r#"{"later":{"environment":[],"alias":["later"]}}"#),
     ] {
         let bundle = share.join(name).join("1.0.0");
         let env_dir = bundle.join(".envoy");
@@ -120,7 +121,7 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
             format!(r#"{{"bndlid":"gt:{name}","version":"1.0.0"}}"#),
         )
         .expect("Bundle marker");
-        let file = if name == "tool" {
+        let file = if name == "tool" || name == "extra" {
             "commands.json"
         } else {
             "global_env.json"
@@ -203,6 +204,47 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
         .success();
     assert_eq!(stdout_text(&assert).trim(), "studio");
     assert!(!compiled_cache.join("bundles/gt/settings/1.0.0").exists());
+
+    for args in [vec!["--noop", "run"], vec!["cache", "warm", "run"]] {
+        base_command()
+            .arg(format!("--stack={}", stack.display()))
+            .args(args)
+            .env("ENVOY_CACHE", "on")
+            .env("ENVOY_CACHE_ROOT", &compiled_cache)
+            .env("ENVOY_CONFIG_ROOT", root.join("config"))
+            .assert()
+            .success();
+    }
+
+    for args in [
+        vec!["--noop", "later"],
+        vec!["cache", "warm", "later"],
+        vec!["--noop"],
+        vec!["cache", "warm"],
+    ] {
+        let assert = base_command()
+            .arg(format!("--stack={}", stack.display()))
+            .args(&args)
+            .env("ENVOY_CACHE", "on")
+            .env("ENVOY_CACHE_ROOT", &compiled_cache)
+            .env("ENVOY_CONFIG_ROOT", root.join("config"))
+            .assert()
+            .failure();
+        let stdout = stdout_text(&assert);
+        assert!(stdout.contains("gt:extra@1.0.0"), "{args:?}: {stdout}");
+        assert!(stdout.contains("unavailable"), "{args:?}: {stdout}");
+        assert!(!stdout.contains("no .bundle marker"), "{args:?}: {stdout}");
+    }
+
+    let assert = base_command()
+        .arg(format!("--stack={}", stack.display()))
+        .arg("--noop")
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &fallback_cache)
+        .env("ENVOY_CONFIG_ROOT", root.join("config"))
+        .assert()
+        .failure();
+    assert!(stdout_text(&assert).contains("gt:extra@1.0.0"));
 
     let assert = base_command()
         .arg(format!("--stack={}", stack.display()))

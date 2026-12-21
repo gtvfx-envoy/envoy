@@ -464,8 +464,7 @@ pub struct WarmReport {
     pub filled_bytes: u64,
     /// Bundles that were already in the store.
     pub already_cached: usize,
-    /// Bundles the store could not take, with why. They still run from where
-    /// they are.
+    /// Bundles the store could not take, with why.
     pub failed: Vec<(String, String)>,
     /// Bundles that are never cached, such as checkouts, with why.
     pub not_cacheable: Vec<(String, String)>,
@@ -477,6 +476,28 @@ pub struct WarmReport {
 /// finds everything already local.
 pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> WarmReport {
     let offers = in_parallel(bundles.to_vec(), PARALLEL_FILLS, |bundle| {
+        if bundle.is_metadata_only() {
+            let version = Bundle::from_info(bundle.clone()).version();
+            let bndlid = bundle.bndlid();
+            let source = crate::compiled_stack::identity(&bundle);
+            return match source {
+                Ok(Some((id, source_version))) if id == bndlid && source_version == version => {
+                    Ok(offer(bundle, store, observer))
+                }
+                source => {
+                    let reason = match source {
+                        Ok(None) => "Bundle source unavailable or published marker missing".into(),
+                        Ok(Some(_)) => "Bundle source identity or version changed".into(),
+                        Err(error) => format!("Bundle source unavailable or invalid: {error}"),
+                    };
+                    Ok(Offered {
+                        bundle,
+                        label: format!("{bndlid}@{version}"),
+                        result: Err(Stay::Failed(reason)),
+                    })
+                }
+            };
+        }
         if is_published_bundle(&bundle.root) {
             Ok(offer(bundle, store, observer))
         } else {
@@ -505,6 +526,24 @@ pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> W
     }
 
     report
+}
+
+/// Published snapshot entries omitted from the recovered Bundle list.
+pub fn missing_published_snapshot_bundles(
+    unavailable: &[String],
+    bundles: &[BundleInfo],
+) -> Vec<String> {
+    unavailable
+        .iter()
+        .filter(|label| {
+            label.rsplit_once('@').is_some_and(|(id, version)| {
+                !bundles.iter().any(|bundle| {
+                    bundle.bndlid() == id && Bundle::from_info(bundle.clone()).version() == version
+                })
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// How a bundle stands with the store, for `--diagnose` and `envoy cache`.
@@ -1438,6 +1477,24 @@ mod tests {
         let infos = offline.bundle_infos().expect("offline bundle infos");
         let mut registry = CommandRegistry::empty();
         registry.load_from_bundles(&infos);
+        let store = Store::open_existing(&settings.root)
+            .expect("store opens")
+            .expect("store exists");
+        let report = warm_command(
+            &registry,
+            &infos,
+            "later",
+            None,
+            &store,
+            &envoy_store::Quiet,
+        );
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|(label, _)| label == "ext:lib@2.0.0"),
+            "{report:?}"
+        );
         let error =
             crate::runtime::prepare_env("later", &registry, Some(&infos), false, None, None)
                 .expect_err("missing published environment must not be skipped");
@@ -1693,6 +1750,62 @@ server:/export /home nfs4 rw 0 0
         let second = warm(&bundles, &store, &envoy_store::Quiet);
         assert!(second.filled.is_empty(), "everything is already local");
         assert_eq!(second.already_cached, 4);
+    }
+
+    #[test]
+    fn warm_revalidates_the_source_of_metadata_only_bundles() {
+        let temp = tempdir().expect("tempdir is created");
+        let source = published(temp.path(), "gt", "tool", "1.0.0");
+        let remembered = BundleInfo::from_compiled_snapshot(
+            source.root.clone(),
+            "tool".into(),
+            "gt".into(),
+            "1.0.0".into(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        let store = Store::open(temp.path().join("store")).expect("store opens");
+        let report = warm(
+            std::slice::from_ref(&remembered),
+            &store,
+            &envoy_store::Quiet,
+        );
+        assert_eq!(report.filled, vec!["gt:tool@1.0.0"]);
+        assert!(report.failed.is_empty());
+
+        fs::write(
+            source.root.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"2.0.0"}"#,
+        )
+        .expect("change source version");
+        let other_store = Store::open(temp.path().join("other-store")).expect("store opens");
+        let report = warm(&[remembered], &other_store, &envoy_store::Quiet);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "gt:tool@1.0.0");
+        assert!(report.failed[0].1.contains("identity or version changed"));
+        assert!(report.filled.is_empty());
+    }
+
+    #[test]
+    fn missing_snapshot_entries_only_include_omitted_published_versions() {
+        let temp = tempdir().expect("tempdir is created");
+        let bundle = BundleInfo::from_compiled_snapshot(
+            temp.path().join("tool"),
+            "tool".into(),
+            "gt".into(),
+            "1.0.0".into(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        let unavailable = vec![
+            "gt:tool@1.0.0".into(),
+            "gt:tool@2.0.0".into(),
+            "gt:checkout".into(),
+        ];
+        assert_eq!(
+            missing_published_snapshot_bundles(&unavailable, &[bundle]),
+            vec!["gt:tool@2.0.0"]
+        );
     }
 
     /// Holds every fill at its start until `wanted` fills have started, so a

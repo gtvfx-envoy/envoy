@@ -100,6 +100,9 @@ en -s=studio --noop python     # only what python needs
 ```
 
 Nothing is launched. Bundles already in the cache are skipped, so running it again is quick. It exits with `1` if a bundle could not be cached, so a scheduled run shows up as failed.
+When offline, warming fails if a required published Bundle is unavailable.
+Command-specific warming can still succeed without a Bundle whose contribution
+is entirely compiled, path-independent metadata.
 
 ## When the share is unreachable
 

@@ -269,7 +269,7 @@ fn collect_commands(text: &str, files: &mut BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn identity(bundle: &BundleInfo) -> Result<Option<(String, String)>> {
+pub(crate) fn identity(bundle: &BundleInfo) -> Result<Option<(String, String)>> {
     let marker = bundle.root.join(".bundle");
     match fs::symlink_metadata(&marker) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

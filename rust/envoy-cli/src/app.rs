@@ -448,6 +448,10 @@ fn run_cli(cli: Cli, raw_argv: &[String]) -> i32 {
             target,
             cli.env.as_deref(),
             &cache,
+            stack
+                .as_ref()
+                .and_then(Stack::snapshot_info)
+                .map_or(&[], |info| info.unavailable.as_slice()),
         );
         return emission(CommandKind::Noop)
             .with_stack(stack.as_ref())
