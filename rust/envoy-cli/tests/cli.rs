@@ -381,6 +381,39 @@ fn cache_upgrade_requires_quiescence_confirmation_and_preserves_old_entries() {
     assert!(!old.exists());
 }
 
+#[test]
+fn cache_commands_explain_how_to_recover_a_missing_or_invalid_marker() {
+    for corrupt in [false, true] {
+        let scratch = ScratchDir::new("envoy_cache_bad_marker");
+        let cache = scratch.path().join("cache");
+        let entry = cache.join("bundles").join("gt").join("tool").join("v1");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("keep.txt"), "preserve").unwrap();
+        if corrupt {
+            fs::write(cache.join("store.json"), "{").unwrap();
+        }
+        for action in [
+            vec!["cache", "status"],
+            vec!["cache", "clear"],
+            vec!["cache", "upgrade", "--confirm-quiescent"],
+        ] {
+            let result = base_command()
+                .arg("--cache-root")
+                .arg(&cache)
+                .args(action)
+                .assert()
+                .failure();
+            let error = stderr_text(&result);
+            assert!(error.contains("restore"), "{error}");
+            assert!(error.contains("move the cache directory aside"), "{error}");
+            assert_eq!(
+                fs::read_to_string(entry.join("keep.txt")).unwrap(),
+                "preserve"
+            );
+        }
+    }
+}
+
 /// All JSON files dropped under `dir`, sorted by filename (chronological,
 /// since telemetry file-drop names are timestamp-prefixed).
 fn telemetry_files_in(dir: &Path) -> Vec<PathBuf> {

@@ -99,6 +99,19 @@ impl BundleInfo {
         self.dev_source.as_deref()
     }
 
+    pub(crate) fn current_cache_version(&self) -> String {
+        let version = Bundle::from_info(self.clone()).version();
+        if self
+            .dev_source
+            .as_ref()
+            .is_some_and(|source| source != &self.root || version == super::BUNDLE_CHECKOUT)
+        {
+            super::BUNDLE_DEV.to_string()
+        } else {
+            version
+        }
+    }
+
     pub(crate) fn from_compiled_snapshot(
         root: PathBuf,
         name: String,
@@ -148,11 +161,23 @@ impl BundleInfo {
 
     /// Return this Bundle with a different root, preserving compiled metadata.
     pub(crate) fn at_root(&self, root: PathBuf) -> Self {
+        let refreshes_source = self
+            .dev_source
+            .as_ref()
+            .map_or(root == self.root, |source| source == &root);
         let mut bundle = Self::new(root, self.name.clone(), self.namespace.clone());
-        bundle.dev_source.clone_from(&self.dev_source);
+        if !refreshes_source {
+            bundle.dev_source.clone_from(&self.dev_source);
+        }
         if let Some(inventory) = &self.compiled_inventory {
             bundle.set_compiled_metadata(self.compiled_env.clone(), inventory.clone());
         }
+        bundle
+    }
+
+    pub(crate) fn at_cached_root(&self, root: PathBuf, source: Option<PathBuf>) -> Self {
+        let mut bundle = self.at_root(root);
+        bundle.dev_source = source;
         bundle
     }
 

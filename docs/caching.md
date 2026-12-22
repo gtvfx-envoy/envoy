@@ -108,6 +108,11 @@ older process that already has the cache open. Older Envoy versions cannot use
 the upgraded store and may run from source instead. The launcher may need the
 network source to start the new executable before the upgrade.
 
+If `store.json` is missing or invalid, Envoy cannot safely infer the cache
+format. Stop all Envoy processes using it and restore the marker from a
+matching backup, or move the entire cache directory aside and start a fresh
+cache. Inspect the old contents before removing them; do not invent a marker.
+
 Keep the cache on a local disk. If the directory is on a network location (a UNC path on Windows, an NFS or SMB mount on Linux), `envoy cache status` and `envoy --diagnose` warn about it: a cache there saves little, since every read still crosses the network, and file locks, which keep two envoys from copying the same bundle at once, are not reliable on some network filesystems. A home directory mounted over NFS is the usual cause; point `ENVOY_CACHE_ROOT` at a local disk instead.
 
 ## Settings

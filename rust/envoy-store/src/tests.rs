@@ -325,6 +325,33 @@ fn case_colliding_keys_do_not_replace_the_first_entry() {
 }
 
 #[test]
+fn nested_groups_allow_case_variants_with_distinct_version_directories() {
+    let fixture = fixture();
+    let first = EntryKey::new("Envoy", "Ext:Python", "v1").unwrap();
+    let second = EntryKey::new("envoy", "ext:python", "v2").unwrap();
+    drop(
+        fixture
+            .store
+            .ensure(&first, &fixture.source, &Quiet)
+            .unwrap(),
+    );
+    if !fixture.store.entry_path(&second).parent().unwrap().exists() {
+        return;
+    }
+
+    drop(
+        fixture
+            .store
+            .ensure(&second, &fixture.source, &Quiet)
+            .unwrap(),
+    );
+    let entries = fixture.store.list();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry.usable()));
+    assert_eq!(fixture.store.clear().removed.len(), 2);
+}
+
+#[test]
 fn damaged_state_does_not_allow_a_case_colliding_entry_to_replace_it() {
     let fixture = fixture();
     let first = EntryKey::new("Envoy", "Ext", "v1").unwrap();
@@ -534,6 +561,116 @@ fn development_cache_requires_source_and_refuses_refresh_while_in_use() {
 }
 
 #[test]
+fn development_fill_rechecks_a_previous_path_length_refusal() {
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+    write(&fixture.source.join(".bundle"), r#"{"version":"dev"}"#);
+    let long = fixture.source.join("x".repeat(90));
+    write(&long, "payload");
+    let cap = fixture.store.entry_path(&key).as_os_str().len() + 45;
+    let store = fixture
+        .store
+        .clone()
+        .with_long_paths(LongPaths::On)
+        .with_path_cap(PathCap::Limit(cap));
+    assert!(matches!(
+        store.ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(())),
+        Err(StoreError::PathTooLong { .. })
+    ));
+    fs::remove_file(long).unwrap();
+    let entry = store
+        .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+        .expect("shortening a development publish allows caching");
+    assert!(matches!(entry.outcome, Outcome::Filled { .. }));
+    assert!(store.refusal(&key).is_none());
+}
+
+#[test]
+fn nested_refusal_records_are_listed_and_removed_by_clear() {
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:python:tools", "1.0").unwrap();
+    let cap = fixture.store.entry_path(&key).as_os_str().len() + 1;
+    let store = fixture
+        .store
+        .clone()
+        .with_long_paths(LongPaths::On)
+        .with_path_cap(PathCap::Limit(cap));
+    assert!(matches!(
+        store.ensure(&key, &fixture.source, &Quiet),
+        Err(StoreError::PathTooLong { .. })
+    ));
+    assert_eq!(store.refusals().len(), 1);
+    assert_eq!(store.refusals()[0].0, key);
+    store.clear();
+    assert!(store.refusals().is_empty());
+}
+
+#[test]
+fn development_source_version_change_reports_the_actual_cause() {
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+    write(&fixture.source.join(".bundle"), r#"{"version":"1.0"}"#);
+    let error = fixture
+        .store
+        .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::MutableSourceVersionChanged { .. }
+    ));
+    assert!(error.to_string().contains("no longer declares version dev"));
+}
+
+#[test]
+fn development_hit_fails_if_source_changes_during_validation() {
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+    write(&fixture.source.join(".bundle"), r#"{"version":"dev"}"#);
+    drop(
+        fixture
+            .store
+            .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+            .unwrap(),
+    );
+    let calls = AtomicU32::new(0);
+    let changed = fixture.source.join("lib").join("a").join("one.py");
+    let error = fixture
+        .store
+        .ensure_development(&key, &fixture.source, &Quiet, &|_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                fs::write(&changed, "new")?;
+                File::options()
+                    .write(true)
+                    .open(&changed)?
+                    .set_modified(SystemTime::now() + Duration::from_secs(2))?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(error, StoreError::MutableSourceChanged { .. }));
+    assert_eq!(
+        fs::read_to_string(fixture.store.entry_path(&key).join("lib/a/one.py")).unwrap(),
+        "one"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn development_fingerprinting_refuses_special_files() {
+    use std::os::unix::net::UnixListener;
+
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+    write(&fixture.source.join(".bundle"), r#"{"version":"dev"}"#);
+    let _socket = UnixListener::bind(fixture.source.join("socket")).unwrap();
+    let error = fixture
+        .store
+        .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+        .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"));
+}
+
+#[test]
 fn development_refresh_refuses_another_process_lease() {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
@@ -612,6 +749,47 @@ fn development_refresh_refuses_another_process_lease() {
         fs::read_to_string(refreshed.path.join("lib/a/one.py")).unwrap(),
         "new"
     );
+}
+
+#[test]
+fn concurrent_development_refreshes_reuse_the_new_entry() {
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+    write(&fixture.source.join(".bundle"), r#"{"version":"dev"}"#);
+    drop(
+        fixture
+            .store
+            .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+            .unwrap(),
+    );
+    for round in 0..8 {
+        write(
+            &fixture.source.join("changed.txt"),
+            &format!("round {round}"),
+        );
+        let barrier = Barrier::new(2);
+        let entries = thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let fixture = &fixture;
+                    let key = &key;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let store = Store::open(fixture.store.root()).unwrap();
+                        barrier.wait();
+                        store.ensure_development(key, &fixture.source, &Quiet, &|_| Ok(()))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap().expect("concurrent launch succeeds"))
+                .collect::<Vec<_>>()
+        });
+        assert!(entries.iter().all(|entry| {
+            fs::read_to_string(entry.path.join("changed.txt")).unwrap() == format!("round {round}")
+        }));
+    }
 }
 
 #[test]
@@ -764,6 +942,76 @@ fn v1_upgrade_requires_confirmation_and_preserves_cached_entries() {
     let upgraded = Store::open(fixture.store.root()).unwrap();
     assert!(upgraded.lookup(&key("1.0.0")).is_some());
     assert_eq!(read_tree(&original), read_tree(&fixture.source));
+}
+
+#[test]
+fn v1_upgrade_refuses_newer_entry_formats_without_modifying_them() {
+    let fixture = fixture();
+    let key = key("1.0");
+    let entry = fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap();
+    let canonical = entry.path.clone();
+    drop(entry);
+    let legacy = canonical.with_file_name("1.0");
+    fs::rename(&canonical, &legacy).unwrap();
+    let state_path = legacy.join(".store").join("state.json");
+    let state = r#"{"format":999,"newer_layout":true}"#;
+    fs::write(&state_path, state).unwrap();
+    let key_path = legacy.join(".store").join("key.json");
+    let key_before = fs::read(&key_path).unwrap();
+    fs::write(
+        fixture.store.root().join("store.json"),
+        r#"{"format":1,"created_by":"old"}"#,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        Store::upgrade(fixture.store.root(), true),
+        Err(StoreError::UnsupportedFormat { found: 999, .. })
+    ));
+    assert!(legacy.exists());
+    assert!(!canonical.exists());
+    assert_eq!(fs::read_to_string(state_path).unwrap(), state);
+    assert_eq!(fs::read(key_path).unwrap(), key_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn v1_upgrade_preserves_dangling_symlinks_at_normalized_destinations() {
+    use std::os::unix::fs::symlink;
+
+    for refusal_record in [false, true] {
+        let fixture = fixture();
+        let key = key("1.0");
+        let entry = fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap();
+        let canonical = entry.path.clone();
+        drop(entry);
+        let legacy = canonical.with_file_name("1.0");
+        fs::rename(&canonical, &legacy).unwrap();
+        let target = if refusal_record {
+            let refused = fixture.store.root().join("refused");
+            let old = refused.join("ext~python~1.0.json");
+            refusal::write(&old, &Refusal::path_too_long(123)).unwrap();
+            refused.join("ext~python~v1.0.json")
+        } else {
+            canonical
+        };
+        symlink("missing-target", &target).unwrap();
+        fs::write(
+            fixture.store.root().join("store.json"),
+            r#"{"format":1,"created_by":"old"}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            Store::upgrade(fixture.store.root(), true),
+            Err(StoreError::CachePathConflict { .. })
+        ));
+        assert!(fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(legacy.exists());
+    }
 }
 
 #[test]
@@ -1260,6 +1508,57 @@ fn prune_leaves_an_entry_that_is_in_use() {
     let released = fixture.store.prune(&PrunePolicy::idle_for(30 * DAY));
     assert_eq!(released.removed, vec![key.clone()]);
     assert!(fixture.store.lookup(&key).is_none());
+}
+
+#[test]
+fn deleting_a_retired_entry_does_not_hold_the_tree_lock() {
+    let fixture = fixture();
+    let key = key("1.0");
+    drop(fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap());
+    let info = fixture.store.list().remove(0);
+    let mut tree_was_available = false;
+    assert!(fixture
+        .store
+        .remove_entry_with(&info, |path| {
+            let lock =
+                crate::lock::LockFile::open(&fixture.store.root().join("locks").join(".tree.lock"))
+                    .unwrap();
+            tree_was_available = lock.try_exclusive().unwrap();
+            crate::fill::remove_tree(path);
+        })
+        .unwrap());
+    assert!(
+        tree_was_available,
+        "recursive deletion must not hold the tree lock"
+    );
+}
+
+#[test]
+fn replacing_an_entry_does_not_hold_the_tree_lock_during_deletion() {
+    let fixture = fixture();
+    let key = key("1.0");
+    drop(fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap());
+    let staging = fixture._temp.path().join("replacement");
+    write(&staging.join("new.txt"), "new");
+    let mut tree_was_available = false;
+    fixture
+        .store
+        .publish_with(&key, &staging, |path| {
+            let lock =
+                crate::lock::LockFile::open(&fixture.store.root().join("locks").join(".tree.lock"))
+                    .unwrap();
+            tree_was_available = lock.try_exclusive().unwrap();
+            crate::fill::remove_tree(path);
+        })
+        .unwrap();
+    assert!(
+        tree_was_available,
+        "recursive deletion must not hold the tree lock"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.store.entry_path(&key).join("new.txt")).unwrap(),
+        "new"
+    );
 }
 
 #[test]

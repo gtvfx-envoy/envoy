@@ -216,10 +216,7 @@ impl Store {
         }
         let marker_path = root.join(STORE_FILE);
         if !marker_path.is_file() {
-            return Err(io_error(&marker_path)(io::Error::new(
-                io::ErrorKind::NotFound,
-                "existing store marker not found",
-            )));
+            return Err(StoreError::DamagedStoreMarker { path: marker_path });
         }
         let upgrade_lock = LockFile::open(&root.join(LOCKS_DIR).join(".upgrade.lock"))?;
         if !upgrade_lock.try_exclusive()? {
@@ -227,9 +224,16 @@ impl Store {
                 "another cache upgrade is in progress",
             )));
         }
-        let text = fs::read_to_string(&marker_path).map_err(io_error(&marker_path))?;
-        let marker: StoreMarker = serde_json::from_str(&text)
-            .map_err(|error| io_error(&marker_path)(io::Error::other(error)))?;
+        let text = fs::read_to_string(&marker_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                StoreError::DamagedStoreMarker {
+                    path: marker_path.clone(),
+                }
+            } else {
+                io_error(&marker_path)(error)
+            }
+        })?;
+        let marker = parse_store_marker(&text, &marker_path)?;
         if marker.format > STORE_FORMAT {
             return Err(StoreError::UnsupportedFormat {
                 path: root.to_path_buf(),
@@ -262,12 +266,12 @@ impl Store {
                             format!("cannot safely upgrade this entry: {error}"),
                         ))
                     })?;
-                    if read_state(&version).is_some() {
+                    if check_upgrade_entry_state(&version)? {
                         keys.push((version.clone(), key.clone()));
                     }
                     let destination = root.join(key.relative_dir());
                     if destination != version {
-                        if destination.exists() {
+                        if path_is_occupied(&destination)? {
                             return Err(StoreError::CachePathConflict {
                                 key: key.to_string(),
                                 path: destination,
@@ -299,7 +303,7 @@ impl Store {
                     };
                     let destination = refusal_root.join(key.refusal_file_name());
                     if destination != record.path() {
-                        if destination.exists() {
+                        if path_is_occupied(&destination)? {
                             return Err(StoreError::CachePathConflict {
                                 key: key.to_string(),
                                 path: destination,
@@ -357,10 +361,12 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 initialize_store_marker(&root, &marker_path)?
             }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(StoreError::DamagedStoreMarker { path: marker_path });
+            }
             Err(error) => return Err(io_error(&marker_path)(error)),
         };
-        let marker: StoreMarker = serde_json::from_str(&text)
-            .map_err(|error| io_error(&marker_path)(io::Error::other(error)))?;
+        let marker = parse_store_marker(&text, &marker_path)?;
         if marker.format > STORE_FORMAT {
             return Err(StoreError::UnsupportedFormat {
                 path: root,
@@ -418,10 +424,7 @@ impl Store {
         if !root.join(STORE_FILE).is_file() {
             if root.join(BUNDLES_DIR).exists() {
                 let marker = root.join(STORE_FILE);
-                return Err(io_error(&marker)(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "store marker is missing; existing cache cannot be upgraded safely",
-                )));
+                return Err(StoreError::DamagedStoreMarker { path: marker });
             }
             return Ok(None);
         }
@@ -522,7 +525,9 @@ impl Store {
                 Err(source) => return Err(io_error(&path)(source)),
                 Ok(metadata) => {
                     if !metadata.file_type().is_dir()
-                        || Self::group_identity(&path).as_ref() != Some(&identity)
+                        || Self::group_identity(&path).is_none_or(|stored| {
+                            !self.same_group_identity(&path, &stored, &identity)
+                        })
                     {
                         return Err(StoreError::CachePathConflict {
                             key: key.to_string(),
@@ -533,6 +538,21 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    fn same_group_identity(&self, path: &Path, stored: &str, expected: &str) -> bool {
+        if stored == expected {
+            return true;
+        }
+        if !stored.eq_ignore_ascii_case(expected) {
+            return false;
+        }
+        let mut stored_path = PathBuf::from(BUNDLES_DIR);
+        stored_path.extend(stored.split(':'));
+        let Ok(expected_path) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        same_directory(&self.root, &stored_path, expected_path)
     }
 
     fn contains_nested_metadata(directory: &Path) -> io::Result<bool> {
@@ -678,14 +698,33 @@ impl Store {
         let lock = self.lock_for(key)?;
         let mut filled = None;
         let mut announced = false;
+        let _development_turn = if validate_source.is_some() {
+            let turn = LockFile::open(
+                &self
+                    .locks_dir()
+                    .join(".development")
+                    .join(key.lock_file_name()),
+            )?;
+            while !turn.try_exclusive()? {
+                announce(&mut announced, key, observer);
+                thread::sleep(LOCK_POLL);
+            }
+            Some(turn)
+        } else {
+            None
+        };
 
         'attempt: for _ in 0..ENSURE_ATTEMPTS {
-            let source_fingerprint = if let Some(validate) = validate_source {
+            let (source_fingerprint, source_stamp) = if let Some(validate) = validate_source {
                 read_dev_marker(key, source)?;
                 validate(source).map_err(io_error(source))?;
-                Some(crate::dev_fingerprint::fingerprint(source).map_err(io_error(source))?)
+                let stamp =
+                    crate::dev_fingerprint::source_stamp(source).map_err(io_error(source))?;
+                let fingerprint =
+                    crate::dev_fingerprint::fingerprint(source).map_err(io_error(source))?;
+                (Some(fingerprint), Some(stamp))
             } else {
-                None
+                (None, None)
             };
             let development = source_fingerprint.as_deref().zip(validate_source).map(
                 |(fingerprint, validate)| Development {
@@ -713,11 +752,11 @@ impl Store {
             });
             if let (Some(state), true) = (cached.as_ref(), current) {
                 self.check_still_fits(key, state)?;
-                if let Some(fingerprint) = &source_fingerprint {
+                if let Some(stamp) = &source_stamp {
                     validate_source.expect("development validator")(source)
                         .map_err(io_error(source))?;
-                    if crate::dev_fingerprint::fingerprint(source).map_err(io_error(source))?
-                        != *fingerprint
+                    if crate::dev_fingerprint::source_stamp(source).map_err(io_error(source))?
+                        != *stamp
                     {
                         return Err(StoreError::MutableSourceChanged {
                             key: key.to_string(),
@@ -780,8 +819,10 @@ impl Store {
         development: Option<Development<'_>>,
     ) -> Result<Outcome> {
         // An entry already found not to fit costs nothing to refuse again.
-        if let Some(error) = self.remembered_refusal(key) {
-            return Err(error);
+        if development.is_none() {
+            if let Some(error) = self.remembered_refusal(key) {
+                return Err(error);
+            }
         }
 
         if !source.is_dir() {
@@ -796,6 +837,9 @@ impl Store {
         if let Err(error) = self.check_path_budget(key, plan.longest, false) {
             self.remember_refusal(key, plan.longest);
             return Err(error);
+        }
+        if development.is_some() {
+            let _ = fs::remove_file(self.refusal_path(key));
         }
         let _room = self.promise_room(key, &plan)?;
 
@@ -873,6 +917,15 @@ impl Store {
 
     /// Move a finished staging directory into place.
     fn publish(&self, key: &EntryKey, staging: &Path) -> Result<()> {
+        self.publish_with(key, staging, fill::remove_tree)
+    }
+
+    pub(crate) fn publish_with(
+        &self,
+        key: &EntryKey,
+        staging: &Path,
+        delete: impl FnOnce(&Path),
+    ) -> Result<()> {
         let _tree = self.lock_tree()?;
         self.check_groups(key)?;
         for (group, identity) in self.group_paths(key) {
@@ -901,7 +954,7 @@ impl Store {
         // We hold the entry's exclusive lock, so anything already here is a
         // leftover: a partial directory, or one this envoy cannot read.
         check_entry_identity(&entry, key)?;
-        if entry.exists() {
+        let retired = if entry.exists() {
             if read_state(&entry).is_none()
                 && Self::contains_nested_metadata(&entry).map_err(io_error(&entry))?
             {
@@ -910,13 +963,22 @@ impl Store {
                     path: entry,
                 });
             }
-            self.discard(&entry)?;
-        }
+            Some(self.move_to_trash(&entry)?)
+        } else {
+            None
+        };
 
-        if let Some(parent) = entry.parent() {
-            fs::create_dir_all(parent).map_err(io_error(parent))?;
+        let result = (|| {
+            if let Some(parent) = entry.parent() {
+                fs::create_dir_all(parent).map_err(io_error(parent))?;
+            }
+            fill::rename_with_retry(staging, &entry).map_err(io_error(&entry))
+        })();
+        drop(_tree);
+        if let Some(retired) = retired {
+            delete(&retired);
         }
-        fill::rename_with_retry(staging, &entry).map_err(io_error(&entry))
+        result
     }
 
     pub(crate) fn stage_group(&self, identity: &str) -> Result<PathBuf> {
@@ -945,13 +1007,18 @@ impl Store {
 
     /// Move a directory out of the way, then delete it.
     fn discard(&self, directory: &Path) -> Result<()> {
+        let target = self.move_to_trash(directory)?;
+        fill::remove_tree(&target);
+        Ok(())
+    }
+
+    fn move_to_trash(&self, directory: &Path) -> Result<PathBuf> {
         let trash = self.trash_dir();
         fs::create_dir_all(&trash).map_err(io_error(&trash))?;
 
         let target = trash.join(unique_name());
         fill::rename_with_retry(directory, &target).map_err(io_error(directory))?;
-        fill::remove_tree(&target);
-        Ok(())
+        Ok(target)
     }
 
     fn new_staging_path(&self) -> PathBuf {
@@ -1289,6 +1356,14 @@ impl Store {
     /// Remove one entry if nothing is using it. Returns `false` when it is
     /// in use.
     fn remove_entry(&self, info: &EntryInfo) -> Result<bool> {
+        self.remove_entry_with(info, fill::remove_tree)
+    }
+
+    pub(crate) fn remove_entry_with(
+        &self,
+        info: &EntryInfo,
+        delete: impl FnOnce(&Path),
+    ) -> Result<bool> {
         let lock = self.lock_for(&info.key)?;
         if !lock.try_exclusive()? {
             return Ok(false);
@@ -1318,19 +1393,79 @@ impl Store {
 
         // On Windows the rename fails while a process has a file open inside
         // the entry, which also marks it as in use.
-        let removed = match self.discard(&info.path) {
-            Ok(()) => true,
-            Err(StoreError::Io { source, .. }) if source.kind() != io::ErrorKind::NotFound => false,
+        let removed = match self.move_to_trash(&info.path) {
+            Ok(path) => Some(path),
+            Err(StoreError::Io { source, .. }) if source.kind() != io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        if removed {
+        if removed.is_some() {
             if let Err(error) = self.remove_empty_groups(&info.key) {
                 tracing::warn!(entry = %info.key, "Could not remove empty cache groups: {error}");
             }
         }
 
+        drop(_tree);
         lock.unlock()?;
-        Ok(removed)
+        if let Some(path) = removed {
+            delete(&path);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+fn check_upgrade_entry_state(entry: &Path) -> Result<bool> {
+    let path = state::state_dir(entry).join("state.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(&path)(error)),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| io_error(&path)(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    let format = value
+        .get("format")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            io_error(&path)(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entry state has no valid format",
+            ))
+        })?;
+    if format > u64::from(STORE_FORMAT) {
+        if let Ok(found) = u32::try_from(format) {
+            return Err(StoreError::UnsupportedFormat {
+                path: entry.to_path_buf(),
+                found,
+                supported: STORE_FORMAT,
+            });
+        }
+        return Err(io_error(&path)(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("entry uses unsupported format {format}"),
+        )));
+    }
+    if read_state(entry).is_none() {
+        return Err(io_error(&path)(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry state cannot be safely upgraded",
+        )));
+    }
+    Ok(true)
+}
+
+fn parse_store_marker(text: &str, path: &Path) -> Result<StoreMarker> {
+    serde_json::from_str(text).map_err(|_| StoreError::DamagedStoreMarker {
+        path: path.to_path_buf(),
+    })
+}
+
+fn path_is_occupied(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(path)(error)),
     }
 }
 
@@ -1342,13 +1477,17 @@ fn initialize_store_marker(root: &Path, marker_path: &Path) -> Result<String> {
     match fs::read_to_string(marker_path) {
         Ok(text) => return Ok(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Err(StoreError::DamagedStoreMarker {
+                path: marker_path.to_path_buf(),
+            });
+        }
         Err(error) => return Err(io_error(marker_path)(error)),
     }
     if root.join(BUNDLES_DIR).exists() {
-        return Err(io_error(marker_path)(io::Error::new(
-            io::ErrorKind::NotFound,
-            "store marker is missing; existing cache cannot be upgraded safely",
-        )));
+        return Err(StoreError::DamagedStoreMarker {
+            path: marker_path.to_path_buf(),
+        });
     }
     let marker = StoreMarker {
         format: STORE_FORMAT,
@@ -1421,8 +1560,10 @@ fn same_cache_location(root: &Path, first: &EntryKey, second: &EntryKey) -> bool
     if first == second {
         return true;
     }
-    let first_path = first.relative_dir();
-    let second_path = second.relative_dir();
+    same_directory(root, &first.relative_dir(), &second.relative_dir())
+}
+
+fn same_directory(root: &Path, first_path: &Path, second_path: &Path) -> bool {
     if !first_path
         .to_string_lossy()
         .eq_ignore_ascii_case(&second_path.to_string_lossy())
@@ -1456,9 +1597,9 @@ fn read_dev_marker(key: &EntryKey, source: &Path) -> Result<()> {
     let data: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|error| io_error(&path)(io::Error::other(error)))?;
     if data.get("version").and_then(serde_json::Value::as_str) != Some("dev") {
-        return Err(StoreError::InvalidSource {
+        return Err(StoreError::MutableSourceVersionChanged {
             key: key.to_string(),
-            path: source.to_path_buf(),
+            path,
         });
     }
     Ok(())

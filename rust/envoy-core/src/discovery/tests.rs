@@ -541,6 +541,47 @@ mod tests {
     }
 
     #[test]
+    fn resolve_bndlid_rejects_a_different_bundles_version_directory() {
+        with_env_lock(|| {
+            let temp = tempdir().unwrap();
+            let root = temp.path();
+            create_published_bundle(
+                &root.join("envoy").join("ext"),
+                "python",
+                json!({"bndlid": "envoy:ext", "version": "python"}),
+                &[],
+                None,
+            );
+            let roots = join_roots(&[root]);
+            let _roots = EnvVarGuard::set(BUNDLE_ROOTS_VAR, Some(roots.as_os_str()));
+            let _cache = EnvVarGuard::set(DISCOVERY_CACHE_DISABLE_VAR, Some(OsStr::new("1")));
+
+            assert!(resolve_bndlid("envoy:ext:python").is_err());
+        });
+    }
+
+    #[test]
+    fn resolve_bndlid_prefers_a_later_direct_checkout_to_an_earlier_release() {
+        with_env_lock(|| {
+            let temp = tempdir().unwrap();
+            let share = temp.path().join("share");
+            let workspace = temp.path().join("workspace");
+            create_published_bundle(
+                &share.join("gt").join("tool"),
+                "v1",
+                json!({"bndlid": "gt:tool", "version": "v1"}),
+                &[],
+                None,
+            );
+            let checkout = create_checkout_bundle(&workspace, "gt", "tool", &[], None);
+            let roots = join_roots(&[&share, &workspace]);
+            let _roots = EnvVarGuard::set(BUNDLE_ROOTS_VAR, Some(roots.as_os_str()));
+
+            assert_same_path(&resolve_bndlid("gt:tool").unwrap(), &checkout);
+        });
+    }
+
+    #[test]
     fn resolves_and_discovers_deep_multisegment_published_ids() {
         with_env_lock(|| {
             let temp = tempdir().expect("temporary directory");
@@ -566,6 +607,56 @@ mod tests {
             let found = discover_bundles_from_roots(&[temp.path().to_string_lossy().to_string()]);
             assert!(found.iter().any(|bundle| bundle.bndlid() == id));
         });
+    }
+
+    #[test]
+    fn refreshing_the_source_redetects_development_versions() {
+        let temp = tempdir().unwrap();
+        let path = create_published_bundle(
+            temp.path(),
+            "tool",
+            json!({"bndlid": "gt:tool", "version": "dev"}),
+            &[],
+            None,
+        );
+        let initial = BundleInfo::new(path.clone(), "tool".into(), "gt".into());
+        assert!(initial.dev_source().is_some());
+        write_json(
+            &path.join(".bundle"),
+            &json!({"bndlid": "gt:tool", "version": "1.0"}),
+        );
+        let released = initial.at_root(path.clone());
+        assert!(released.dev_source().is_none());
+        assert_eq!(released.current_cache_version(), "1.0");
+        write_json(
+            &path.join(".bundle"),
+            &json!({"bndlid": "gt:tool", "version": "dev"}),
+        );
+        let development = released.at_root(path);
+        assert!(development.dev_source().is_some());
+    }
+
+    #[test]
+    fn refreshing_a_cached_development_root_preserves_its_original_source() {
+        let temp = tempdir().unwrap();
+        let source = create_published_bundle(
+            temp.path(),
+            "source",
+            json!({"bndlid": "gt:tool", "version": "dev"}),
+            &[],
+            None,
+        );
+        let cache = create_published_bundle(
+            temp.path(),
+            "cached",
+            json!({"bndlid": "gt:tool", "version": "dev"}),
+            &[],
+            None,
+        );
+        let initial = BundleInfo::new(source.clone(), "tool".into(), "gt".into());
+        let cached = initial.at_cached_root(cache.clone(), Some(source.clone()));
+        let refreshed = cached.at_root(cache);
+        assert_eq!(refreshed.dev_source(), Some(source.as_path()));
     }
 
     #[test]

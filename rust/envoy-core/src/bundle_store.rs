@@ -283,9 +283,8 @@ fn cache_published(
 ) -> crate::error::Result<(Vec<BundleInfo>, Vec<Lease>)> {
     let results = in_parallel(bundles, PARALLEL_FILLS, |bundle| {
         if published.contains(&bundle.root) {
-            let mutable = bundle.dev_source().is_some();
             let offered = offer(bundle, store, observer);
-            if mutable {
+            if offered.mutable {
                 if let Err(Stay::Failed(reason) | Stay::NotCacheable(reason)) = &offered.result {
                     return Err(crate::error::EnvoyError::EnvironmentBuild(format!(
                         "Could not cache {}: {reason}",
@@ -370,6 +369,7 @@ struct Offered {
     label: String,
     result: Result<Outcome, Stay>,
     lease: Option<Lease>,
+    mutable: bool,
 }
 
 /// Why a bundle stayed where it is.
@@ -393,11 +393,8 @@ fn warn(observer: &dyn Observer, bndlid: &str, message: String) {
 fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered {
     let bndlid = bundle.bndlid();
 
-    let version = if bundle.dev_source().is_some() {
-        BUNDLE_DEV.to_string()
-    } else {
-        Bundle::from_info(bundle.clone()).version()
-    };
+    let version = bundle.current_cache_version();
+    let mutable = version == BUNDLE_DEV;
     if version == BUNDLE_CHECKOUT {
         tracing::debug!(bundle_id = %bndlid, "Not cached: {NO_VERSION}");
         return Offered {
@@ -405,6 +402,7 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
             label: bndlid,
             result: Err(Stay::NotCacheable(NO_VERSION.to_string())),
             lease: None,
+            mutable,
         };
     }
     let key = match EntryKey::new(&bundle.namespace, &bundle.name, &version) {
@@ -416,17 +414,20 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                 label: bndlid,
                 result: Err(Stay::NotCacheable(error.to_string())),
                 lease: None,
+                mutable,
             };
         }
     };
     let label = key.to_string();
 
-    let ensured = if version == BUNDLE_DEV {
-        let source = bundle.dev_source().unwrap_or(&bundle.root);
+    let development_source =
+        mutable.then(|| bundle.dev_source().unwrap_or(&bundle.root).to_path_buf());
+    let ensured = if let Some(source) = &development_source {
+        let source_identity = crate::discovery::bundle_identity(source).bndlid();
         store.ensure_development(&key, source, observer, &|source| {
             let current = Bundle::new(source, None)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            if current.bndlid() != bndlid || current.version() != BUNDLE_DEV {
+            if current.bndlid() != source_identity || current.version() != BUNDLE_DEV {
                 return Err(std::io::Error::other(
                     "development Bundle identity or version changed",
                 ));
@@ -442,19 +443,21 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                 observer.cached(&key, bytes, elapsed);
             }
             Offered {
-                bundle: bundle.at_root(ensured.path),
+                bundle: bundle.at_cached_root(ensured.path, development_source),
                 label,
                 result: Ok(ensured.outcome),
                 lease: Some(ensured.lease),
+                mutable,
             }
         }
         Err(error) => {
-            if version == BUNDLE_DEV {
+            if mutable {
                 return Offered {
                     bundle,
                     label,
                     result: Err(Stay::Failed(error.to_string())),
                     lease: None,
+                    mutable,
                 };
             }
             match error {
@@ -489,6 +492,7 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                 label,
                 result: Err(Stay::Failed(error.to_string())),
                 lease: None,
+                mutable,
             }
         }
     }
@@ -547,6 +551,7 @@ pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> W
                         label: format!("{bndlid}@{version}"),
                         result: Err(Stay::Failed(reason)),
                         lease: None,
+                        mutable: false,
                     })
                 }
             };
@@ -573,7 +578,7 @@ pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> W
                 report.filled.push(offered.label);
                 report.filled_bytes += bytes;
             }
-            Err(Stay::NotCacheable(reason)) if offered.bundle.dev_source().is_some() => {
+            Err(Stay::NotCacheable(reason)) if offered.mutable => {
                 report.failed.push((offered.label, reason));
             }
             Err(Stay::NotCacheable(reason)) => report.not_cacheable.push((offered.label, reason)),
@@ -684,6 +689,48 @@ pub fn load_registry_for_run(
     )
 }
 
+/// A registry and Bundle leases held until environment construction succeeds.
+pub struct LeasedRegistry {
+    /// The registry assembled from the selected Bundle roots.
+    pub registry: CommandRegistry,
+    /// The Bundle roots used by the registry.
+    pub bundles: Option<Vec<BundleInfo>>,
+    leases: Vec<Lease>,
+}
+
+impl LeasedRegistry {
+    /// Retain the leases for the lifetime of the process.
+    pub fn retain_leases(self) {
+        for lease in self.leases {
+            hold(lease);
+        }
+    }
+
+    fn into_retained(self) -> (CommandRegistry, Option<Vec<BundleInfo>>) {
+        for lease in self.leases {
+            hold(lease);
+        }
+        (self.registry, self.bundles)
+    }
+}
+
+/// Load a registry while retaining cache leases only for this result.
+///
+/// Dropping the result releases its leases. After successfully preparing an
+/// environment, call [`LeasedRegistry::retain_leases`] to keep its paths valid.
+pub fn load_registry_for_run_leased(
+    bundle_roots: Option<&[String]>,
+    commands_file: Option<&Path>,
+    command: &str,
+    env_override: Option<&str>,
+) -> crate::error::Result<LeasedRegistry> {
+    let settings = CacheSettings::resolve(true);
+    let snapshots = settings.enabled.then_some(settings.root.as_path());
+    let (registry, bundles) =
+        crate::runtime::load_registry_with_snapshots(bundle_roots, commands_file, None, snapshots)?;
+    cache_for_command_leased(registry, bundles, command, env_override, &settings)
+}
+
 /// [`load_registry_for_run`] with the caching settings supplied.
 pub fn load_registry_for_run_with(
     bundle_roots: Option<&[String]>,
@@ -712,31 +759,58 @@ pub fn cache_for_command(
     env_override: Option<&str>,
     settings: &CacheSettings,
 ) -> crate::error::Result<(CommandRegistry, Option<Vec<BundleInfo>>)> {
+    cache_for_command_leased(registry, bundles, command_name, env_override, settings)
+        .map(LeasedRegistry::into_retained)
+}
+
+/// Cache a command's Bundles while keeping leases scoped to the result.
+pub fn cache_for_command_leased(
+    registry: CommandRegistry,
+    bundles: Option<Vec<BundleInfo>>,
+    command_name: &str,
+    env_override: Option<&str>,
+    settings: &CacheSettings,
+) -> crate::error::Result<LeasedRegistry> {
     let Some(bundle_list) = bundles else {
-        return Ok((registry, None));
+        return Ok(LeasedRegistry {
+            registry,
+            bundles: None,
+            leases: Vec::new(),
+        });
     };
     if !settings.enabled {
-        return Ok((registry, Some(bundle_list)));
+        return Ok(LeasedRegistry {
+            registry,
+            bundles: Some(bundle_list),
+            leases: Vec::new(),
+        });
     }
 
     let needed = contributing_roots(&registry, command_name, env_override, &bundle_list);
     let published = published_roots(&bundle_list, &needed);
     if published.is_empty() {
-        return Ok((registry, Some(bundle_list)));
+        return Ok(LeasedRegistry {
+            registry,
+            bundles: Some(bundle_list),
+            leases: Vec::new(),
+        });
     }
-    let has_dev = bundle_list
-        .iter()
-        .any(|bundle| published.contains(&bundle.root) && bundle.dev_source().is_some());
     let store = match Store::open(&settings.root) {
         Ok(store) => store,
-        Err(error) if has_dev => {
-            return Err(crate::error::EnvoyError::EnvironmentBuild(format!(
-                "Could not open development Bundle cache: {error}"
-            )))
-        }
         Err(error) => {
+            if bundle_list.iter().any(|bundle| {
+                published.contains(&bundle.root) && bundle.current_cache_version() == BUNDLE_DEV
+            }) {
+                return Err(crate::error::EnvoyError::EnvironmentBuild(format!(
+                    "Could not open development Bundle cache: {error}"
+                )));
+            }
             tracing::warn!(cache_root = %settings.root.display(), "Bundle caching is unavailable: {error}");
-            return Ok((registry, Some(bundle_list)));
+            return Ok(LeasedRegistry {
+                registry,
+                bundles: Some(bundle_list),
+                leases: Vec::new(),
+            });
         }
     };
 
@@ -752,11 +826,12 @@ pub fn cache_for_command(
     let printer = ProgressPrinter::new();
     let (cached, leases) = cache_published(bundle_list.clone(), &published, &store, &printer)?;
     if cached == bundle_list {
-        for lease in leases {
-            hold(lease);
-        }
         prune_in_background(store, &pruning);
-        return Ok((registry, Some(bundle_list)));
+        return Ok(LeasedRegistry {
+            registry,
+            bundles: Some(bundle_list),
+            leases,
+        });
     }
 
     // Aliases and environment files resolve against bundle roots, so the
@@ -766,12 +841,17 @@ pub fn cache_for_command(
     prune_in_background(store, &pruning);
 
     if rebuilt.get(command_name).is_some() || env_override.is_some() {
-        for lease in leases {
-            hold(lease);
-        }
-        Ok((rebuilt, Some(cached)))
+        Ok(LeasedRegistry {
+            registry: rebuilt,
+            bundles: Some(cached),
+            leases,
+        })
     } else {
-        Ok((registry, Some(bundle_list)))
+        Ok(LeasedRegistry {
+            registry,
+            bundles: Some(bundle_list),
+            leases: Vec::new(),
+        })
     }
 }
 
@@ -1896,6 +1976,61 @@ server:/export /home nfs4 rw 0 0
 
         assert_eq!(report.failed.len(), 1);
         assert!(report.not_cacheable.is_empty());
+    }
+
+    #[test]
+    fn newly_development_bundle_fails_when_the_store_cannot_open() {
+        let temp = tempdir().unwrap();
+        let bundle = published(temp.path(), "gt", "tool", "1.0");
+        fs::write(
+            bundle.envoy_env().join("commands.json"),
+            r#"{"run":{"environment":[],"alias":["tool"]}}"#,
+        )
+        .unwrap();
+        let bundle = BundleInfo::new(bundle.root, "tool".into(), "gt".into());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(std::slice::from_ref(&bundle));
+        fs::write(
+            bundle.root.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"dev"}"#,
+        )
+        .unwrap();
+        let invalid_root = temp.path().join("not-a-directory");
+        fs::write(&invalid_root, "file").unwrap();
+        let settings = CacheSettings {
+            root: invalid_root,
+            ..settings(&[])
+        };
+        assert!(cache_for_command(registry, Some(vec![bundle]), "run", None, &settings).is_err());
+    }
+
+    #[test]
+    fn newly_development_bundle_propagates_a_cache_refusal() {
+        let temp = tempdir().unwrap();
+        let bundle = published(temp.path(), "gt", "tool", "1.0");
+        fs::write(
+            bundle.root.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"dev"}"#,
+        )
+        .unwrap();
+        let store = Store::open(temp.path().join("store"))
+            .unwrap()
+            .with_path_cap(PathCap::Limit(1));
+        let needed = HashSet::from([bundle.root.clone()]);
+        assert!(cache_bundles(vec![bundle], &needed, &store, &envoy_store::Quiet).is_err());
+    }
+
+    #[test]
+    fn development_override_uses_the_physical_source_identity() {
+        let temp = tempdir().unwrap();
+        let source = published(temp.path(), "gt", "actual", "dev");
+        let overridden = BundleInfo::new(source.root, "tool".into(), "studio".into());
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let needed = HashSet::from([overridden.root.clone()]);
+        let bundles =
+            cache_bundles(vec![overridden], &needed, &store, &envoy_store::Quiet).unwrap();
+        assert!(bundles[0].root.starts_with(store.root()));
+        assert_eq!(bundles[0].bndlid(), "studio:tool");
     }
 
     #[test]

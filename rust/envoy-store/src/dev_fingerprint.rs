@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -83,6 +84,60 @@ fn permissions(metadata: &fs::Metadata) -> u32 {
     u32::from(metadata.permissions().readonly())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct SourceStamp {
+    directories: Vec<(PathBuf, SystemTime, u32)>,
+    files: Vec<(PathBuf, u64, SystemTime, u32)>,
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+pub(crate) fn source_stamp(source: &Path) -> io::Result<SourceStamp> {
+    let plan = fill::plan(source)?;
+    let mut directories = Vec::with_capacity(plan.directories.len() + 1);
+    for path in std::iter::once(Path::new("")).chain(plan.directories.iter().map(PathBuf::as_path))
+    {
+        let metadata = fs::metadata(source.join(path))?;
+        directories.push((
+            path.to_path_buf(),
+            metadata.modified()?,
+            permissions(&metadata),
+        ));
+    }
+    let mut files = Vec::with_capacity(plan.files.len());
+    for entry in plan.files {
+        let path = source.join(&entry.relative);
+        let metadata = fs::metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "development Bundle entry is not a regular file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        files.push((
+            entry.relative,
+            metadata.len(),
+            metadata.modified()?,
+            permissions(&metadata),
+        ));
+    }
+    let mut links: Vec<_> = plan
+        .links
+        .into_iter()
+        .map(|link| (link.relative, link.target))
+        .collect();
+    directories.sort();
+    files.sort();
+    links.sort();
+    Ok(SourceStamp {
+        directories,
+        files,
+        links,
+    })
+}
+
 pub(crate) fn fingerprint(source: &Path) -> io::Result<Vec<u8>> {
     let mut plan = fill::plan(source)?;
     plan.directories.sort();
@@ -116,6 +171,15 @@ pub(crate) fn fingerprint(source: &Path) -> io::Result<Vec<u8>> {
         path(&mut hash, &entry.relative);
         let file_path = source.join(&entry.relative);
         let metadata = fs::metadata(&file_path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "development Bundle entry is not a regular file: {}",
+                    file_path.display()
+                ),
+            ));
+        }
         hash.update(permissions(&metadata).to_le_bytes());
         hash.update(entry.size.to_le_bytes());
         let mut file = File::open(file_path)?;

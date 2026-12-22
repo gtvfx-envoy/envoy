@@ -103,6 +103,29 @@ def testChangedDevelopmentBundleInUseRaisesAnError(share):
         envoy.getEnvironment("show", bundle_roots=[str(share)])
 
 
+@pytest.mark.parametrize("api", ["function", "environment", "proc"])
+def testFailedEnvironmentBuildReleasesDevelopmentLease(share, api):
+    """Fixing invalid environment JSON permits a retry in the same process."""
+    bundle = share / "tool" / "1.0.0"
+    (bundle / ".bundle").write_text(
+        json.dumps({"bndlid": "gt:tool", "version": "dev"}), encoding="utf-8"
+    )
+    env_file = bundle / ".envoy" / "show_env.json"
+    env_file.write_text("{", encoding="utf-8")
+
+    def build():
+        if api == "function":
+            return envoy.getEnvironment("show", bundle_roots=[str(share)])["SHOWN_ROOT"]
+        if api == "environment":
+            return envoy.Environment("show", bundle_roots=[str(share)])["SHOWN_ROOT"]
+        return envoy.proc.Environment("show", bundle_roots=[str(share)]).build()["SHOWN_ROOT"]
+
+    with pytest.raises((envoy.EnvironmentBuildError, ValueError)):
+        build()
+    env_file.write_text(json.dumps({"SHOWN_ROOT": "${__BUNDLE__}"}), encoding="utf-8")
+    assert Path(build()).is_dir()
+
+
 def testCompiledStackEnvironmentAndDiagnostics(tmp_path, monkeypatch):
     """The Python API uses compiled metadata without caching a static-only bundle."""
     bundle = _makePublishedBundle(tmp_path / "share", "tool", "1.0.0")

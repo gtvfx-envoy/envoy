@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use envoy_core::bundle_store::load_registry_for_run;
+use envoy_core::bundle_store::load_registry_for_run_leased;
 use envoy_core::runtime::{is_raw_path, prepare_env};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
@@ -270,19 +270,20 @@ fn build_environment(
 
     // Load registry and build environment through the standard path. The
     // environment is for running, so the bundles it needs come from the store.
-    let (registry, bundles) = load_registry_for_run(bundle_roots, commands_file, command, None)
+    let leased = load_registry_for_run_leased(bundle_roots, commands_file, command, None)
         .map_err(|e| PyValueError::new_err(format!("Failed to load registry: {}", e)))?;
 
     let (env, _command_definition) = prepare_env(
         command,
-        &registry,
-        bundles.as_deref(),
+        &leased.registry,
+        leased.bundles.as_deref(),
         inherit_env,
         allowlist,
         None, // env_override not supported in new API
     )
     .map_err(|e| PyValueError::new_err(format!("Failed to build environment: {}", e)))?;
 
+    leased.retain_leases();
     Ok(CachedEnv { env })
 }
 

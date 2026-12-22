@@ -33,16 +33,27 @@ pub fn resolve_bndlid(bndlid: &str) -> Result<PathBuf> {
 
     let roots = split_root_dirs(&roots_str);
 
-    for root in &roots {
-        let candidate = super::util::resolve_input_path(
-            &root
-                .join(&namespace)
-                .join(PathBuf::from_iter(name.split(':'))),
-        );
-        if candidate.is_dir() && candidate.join(super::BUNDLE_ENV_DIR).is_dir() {
-            return Ok(candidate);
+    let candidates: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            super::util::resolve_input_path(
+                &root
+                    .join(&namespace)
+                    .join(PathBuf::from_iter(name.split(':'))),
+            )
+        })
+        .collect();
+    for candidate in &candidates {
+        if candidate.is_dir()
+            && candidate.join(super::BUNDLE_ENV_DIR).is_dir()
+            && (!super::is_published_bundle(candidate)
+                || super::bundle_identity(candidate).bndlid() == bndlid)
+        {
+            return Ok(candidate.clone());
         }
-        let mut versions = match std::fs::read_dir(&candidate) {
+    }
+    for candidate in &candidates {
+        let mut versions = match std::fs::read_dir(candidate) {
             Ok(entries) => entries
                 .flatten()
                 .filter_map(|entry| {
