@@ -2024,13 +2024,26 @@ server:/export /home nfs4 rw 0 0
     fn development_override_uses_the_physical_source_identity() {
         let temp = tempdir().unwrap();
         let source = published(temp.path(), "gt", "actual", "dev");
-        let overridden = BundleInfo::new(source.root, "tool".into(), "studio".into());
+        let target = published(temp.path(), "studio", "tool", "1.0");
+        let (overrides, problems) = crate::runtime::apply_bundle_overrides(
+            vec![target],
+            &[("studio:tool".into(), source.root.clone())],
+        );
+        assert!(problems.is_empty());
         let store = Store::open(temp.path().join("store")).unwrap();
-        let needed = HashSet::from([overridden.root.clone()]);
-        let bundles =
-            cache_bundles(vec![overridden], &needed, &store, &envoy_store::Quiet).unwrap();
+        let needed = HashSet::from([source.root.clone()]);
+        let bundles = cache_bundles(overrides, &needed, &store, &envoy_store::Quiet).unwrap();
         assert!(bundles[0].root.starts_with(store.root()));
         assert_eq!(bundles[0].bndlid(), "studio:tool");
+
+        let namespaced = Bundle::new(&source.root, Some("studio"))
+            .unwrap()
+            .refreshed_info();
+        let needed = HashSet::from([namespaced.root.clone()]);
+        let bundles =
+            cache_bundles(vec![namespaced], &needed, &store, &envoy_store::Quiet).unwrap();
+        assert_eq!(bundles[0].bndlid(), "studio:actual");
+        assert!(bundles[0].root.starts_with(store.root()));
     }
 
     #[test]
