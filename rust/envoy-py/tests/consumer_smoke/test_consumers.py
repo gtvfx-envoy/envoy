@@ -1,6 +1,6 @@
 """Consumer smoke tests for ``envoy-py``, exercising the real API call
-patterns used by ``gt/globals``, ``gt/devtools``, ``gt/krita``, and
-``gt/unreal`` against the compiled wheel. See ``README.md`` in this
+patterns used by ``gtvfx/globals``, ``gtvfx/devtools``, ``gtvfx/krita``, and
+``gtvfx/unreal`` against the compiled wheel. See ``README.md`` in this
 directory for what is/isn't feasible to test standalone in this repo, and
 for the pre-existing (non-regression) issues discovered along the way.
 """
@@ -28,14 +28,14 @@ def _clear_envoy_bndl_roots(monkeypatch):
 def testGlobalsVscodeWrapperWritesLocalStack(tmp_path, monkeypatch):
     """Exercise the VS Code wrapper's Stack-generation code path.
 
-    Skipped when ``gt/globals`` isn't checked out as a sibling directory
+    Skipped when ``gtvfx/globals`` isn't checked out as a sibling directory
     (e.g. in the standalone ``envoy`` repo's own CI, which only checks out
     ``envoy`` itself, not the full ``gtvfx-envoy`` workspace layout).
 
     """
     globals_py = Path(__file__).parents[5] / "globals" / "py"
-    if not (globals_py / "gt" / "vscode" / "wrapper" / "_wrapper.py").is_file():
-        pytest.skip("gt/globals is not checked out as a sibling directory")
+    if not (globals_py / "gtvfx" / "vscode" / "wrapper" / "_wrapper.py").is_file():
+        pytest.skip("gtvfx/globals is not checked out as a sibling directory")
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     sys.path.insert(0, str(globals_py))
@@ -79,8 +79,8 @@ def testGlobalsVscodeWrapperWritesLocalStack(tmp_path, monkeypatch):
 def testGlobalsVscodeWrapperLaunchInjectsStack(tmp_path, monkeypatch):
     """Verify launch selects the generated Stack only in the child process."""
     globals_py = Path(__file__).parents[5] / "globals" / "py"
-    if not (globals_py / "gt" / "vscode" / "wrapper" / "_wrapper.py").is_file():
-        pytest.skip("gt/globals is not checked out as a sibling directory")
+    if not (globals_py / "gtvfx" / "vscode" / "wrapper" / "_wrapper.py").is_file():
+        pytest.skip("gtvfx/globals is not checked out as a sibling directory")
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     sys.path.insert(0, str(globals_py))

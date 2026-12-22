@@ -4,10 +4,10 @@ Exercises the real `envoy`-calling code paths from the 4 known real
 consumers of the `envoy` Python library API (not the `envoy`/`engit` CLI
 binaries), against the compiled `envoy-py` wheel:
 
-- `gt/globals/py/gtvfx/vscode/wrapper/_wrapper.py`
-- `gt/devtools/py/cleanup_branches.py`
-- `gt/krita/wrapper/py/gtvfx/krita/wrapper/__main__.py`
-- `gt/unreal/wrapper/py/gtvfx/unreal/wrapper/__main__.py`
+- `gtvfx/globals/py/gtvfx/vscode/wrapper/_wrapper.py`
+- `gtvfx/devtools/py/cleanup_branches.py`
+- `gtvfx/krita/wrapper/py/gtvfx/krita/wrapper/__main__.py`
+- `gtvfx/unreal/wrapper/py/gtvfx/unreal/wrapper/__main__.py`
 
 ## Running
 
@@ -20,11 +20,11 @@ first), then:
 
 ## Findings
 
-- **`gt/globals` vscode wrapper**: fully testable and exercised for real —
+- **`gtvfx/globals` vscode wrapper**: fully testable and exercised for real —
   `writeLocalStack()` calls `envoy.discoverBundlesAuto()`, writes a validated
   `.estack`, and the launch test verifies that `ENVOY_STACK` is injected into
   the VS Code child environment without mutating the wrapper process.
-- **`gt/devtools/cleanup_branches.py`**: its `envoy.proc.spawn(cmd,
+- **`gtvfx/devtools/cleanup_branches.py`**: its `envoy.proc.spawn(cmd,
   pipeline='build', inheritenv=False, ...)` call passes two kwargs
   (`pipeline`, `inheritenv`) that are not real `subprocess.Popen` parameters.
   Since the free `spawn()` function forwards `**kwargs` straight to
@@ -34,9 +34,9 @@ first), then:
   by this migration. Full end-to-end execution of `cleanup_branches.py`
   isn't otherwise possible in this checkout anyway: it imports
   `gtvfx.gitutils` and `gtvfx.repl`, neither of which exist in this repository.
-- **`gt/krita` / `gt/unreal` wrappers**: their `__main__.py` modules can't be
-  imported standalone in this checkout — `gt/krita/wrapper/_initialize.py`
-  imports `gtvfx.pycore`, and `gt/unreal/wrapper/_initialize.py` imports
+- **`gtvfx/krita` / `gtvfx/unreal` wrappers**: their `__main__.py` modules can't be
+  imported standalone in this checkout — `gtvfx/krita/wrapper/_initialize.py`
+  imports `gtvfx.pycore`, and `gtvfx/unreal/wrapper/_initialize.py` imports
   `gtvfx.winreg`/`gtvfx.win32`, none of which exist in this repository (unrelated
   to this migration; likely internal packages not checked out here, or only
   available from inside the real Krita/Unreal Python environment). Instead,
