@@ -959,6 +959,7 @@ fn development_refresh_preserves_directory_permissions_and_detects_changes() {
     assert_eq!(fixture.store.clear().removed, vec![key]);
     let trash = fixture.store.root().join(".trash");
     assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
+    fs::set_permissions(source_dir, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[cfg(unix)]
