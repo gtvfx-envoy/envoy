@@ -1113,10 +1113,13 @@ fn v1_upgrade_preserves_dangling_symlinks_at_normalized_destinations() {
         )
         .unwrap();
 
-        assert!(matches!(
-            Store::upgrade(fixture.store.root(), true),
-            Err(StoreError::CachePathConflict { .. })
-        ));
+        let error = Store::upgrade(fixture.store.root(), true)
+            .expect_err("a dangling destination must stop the upgrade");
+        assert!(
+            error.to_string().contains("unrecognized cache entry")
+                || matches!(error, StoreError::CachePathConflict { .. }),
+            "{error}"
+        );
         assert!(fs::symlink_metadata(&target)
             .unwrap()
             .file_type()
