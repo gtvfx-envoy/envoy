@@ -582,6 +582,30 @@ mod tests {
     }
 
     #[test]
+    fn resolve_bndlid_preserves_discovery_order_for_noncanonical_checkouts() {
+        with_env_lock(|| {
+            let temp = tempdir().unwrap();
+            let workspace = temp.path().join("user-repos");
+            let checkout = workspace.join("tool");
+            fs::create_dir_all(checkout.join(".git")).unwrap();
+            fs::create_dir_all(checkout.join(".envoy")).unwrap();
+            let share = temp.path().join("share");
+            create_published_bundle(
+                &share.join("gt").join("tool"),
+                "v1",
+                json!({"bndlid": "gt:tool", "version": "v1"}),
+                &[],
+                None,
+            );
+            let roots = join_roots(&[&workspace, &share]);
+            let _roots = EnvVarGuard::set(BUNDLE_ROOTS_VAR, Some(roots.as_os_str()));
+            let _cache = EnvVarGuard::set(DISCOVERY_CACHE_DISABLE_VAR, Some(OsStr::new("1")));
+
+            assert_same_path(&resolve_bndlid("gt:tool").unwrap(), &checkout);
+        });
+    }
+
+    #[test]
     fn resolves_and_discovers_deep_multisegment_published_ids() {
         with_env_lock(|| {
             let temp = tempdir().expect("temporary directory");
@@ -657,6 +681,39 @@ mod tests {
         let cached = initial.at_cached_root(cache.clone(), Some(source.clone()));
         let refreshed = cached.at_root(cache);
         assert_eq!(refreshed.dev_source(), Some(source.as_path()));
+    }
+
+    #[test]
+    fn discovery_cache_retains_the_original_physical_identity() {
+        with_env_lock(|| {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("bundles");
+            let source = create_published_bundle(
+                &root.join("gt").join("tool"),
+                "dev",
+                json!({"bndlid": "gt:tool", "version": "dev"}),
+                &[],
+                None,
+            );
+            let info = BundleInfo::new(source.clone(), "tool".into(), "gt".into());
+            let _cache_root = set_discovery_cache_root(temp.path());
+            let _enabled = EnvVarGuard::set(DISCOVERY_CACHE_DISABLE_VAR, None);
+            crate::discovery::cache::store_cached_discovery_results(
+                std::slice::from_ref(&root),
+                &[info],
+                super::super::BUNDLE_DISCOVERY_DEPTH,
+            );
+            write_json(
+                &source.join(".bundle"),
+                &json!({"bndlid": "gt:other", "version": "dev"}),
+            );
+            let cached = crate::discovery::cache::load_cached_discovery_results(
+                &[root],
+                super::super::BUNDLE_DISCOVERY_DEPTH,
+            )
+            .expect("deep marker changes remain within the brief cache window");
+            assert_eq!(cached[0].source_identity(), "gt:tool");
+        });
     }
 
     #[test]

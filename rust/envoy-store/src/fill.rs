@@ -116,6 +116,12 @@ pub(crate) fn copy_plan(
     observer: &dyn Observer,
 ) -> Result<()> {
     fs::create_dir_all(staging).map_err(io_error(staging))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staging, fs::Permissions::from_mode(0o700))
+            .map_err(io_error(staging))?;
+    }
     for directory in &plan.directories {
         let path = staging.join(directory);
         fs::create_dir_all(&path).map_err(io_error(&path))?;
@@ -145,6 +151,37 @@ pub(crate) fn copy_plan(
         reporter.thread().unpark();
         outcome
     })
+}
+
+#[cfg(unix)]
+pub(crate) fn apply_directory_permissions(
+    source: &Path,
+    staging: &Path,
+    plan: &Plan,
+) -> Result<()> {
+    let mut directories = plan.directories.clone();
+    directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for relative in directories {
+        let source_dir = source.join(&relative);
+        let target_dir = staging.join(&relative);
+        let permissions = fs::metadata(&source_dir)
+            .map_err(io_error(&source_dir))?
+            .permissions();
+        fs::set_permissions(&target_dir, permissions).map_err(io_error(&target_dir))?;
+    }
+    let permissions = fs::metadata(source)
+        .map_err(io_error(source))?
+        .permissions();
+    fs::set_permissions(staging, permissions).map_err(io_error(staging))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn apply_directory_permissions(
+    _source: &Path,
+    _staging: &Path,
+    _plan: &Plan,
+) -> Result<()> {
+    Ok(())
 }
 
 /// Copy `files` from `source` into `staging`, one pool job for each file.
@@ -436,7 +473,40 @@ fn is_network_glitch(error: &io::Error) -> bool {
 /// next cleanup.
 pub(crate) fn remove_tree(path: &Path) {
     if let Err(error) = fs::remove_dir_all(path) {
+        #[cfg(unix)]
+        {
+            make_directories_removable(path);
+            if fs::remove_dir_all(path).is_ok() {
+                return;
+            }
+        }
         tracing::debug!(path = %path.display(), "Could not remove {error}");
+    }
+}
+
+#[cfg(unix)]
+fn make_directories_removable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))
+            {
+                tracing::debug!(path = %path.display(), "Could not make cache directory removable: {error}");
+                continue;
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&path) {
+            pending.extend(entries.flatten().map(|entry| entry.path()));
+        }
     }
 }
 

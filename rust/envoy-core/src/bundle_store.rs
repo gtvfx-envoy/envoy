@@ -423,7 +423,7 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
     let development_source =
         mutable.then(|| bundle.dev_source().unwrap_or(&bundle.root).to_path_buf());
     let ensured = if let Some(source) = &development_source {
-        let source_identity = crate::discovery::bundle_identity(source).bndlid();
+        let source_identity = bundle.source_identity().to_string();
         store.ensure_development(&key, source, observer, &|source| {
             let current = Bundle::new(source, None)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -825,7 +825,11 @@ pub fn cache_for_command_leased(
 
     let printer = ProgressPrinter::new();
     let (cached, leases) = cache_published(bundle_list.clone(), &published, &store, &printer)?;
-    if cached == bundle_list {
+    let refreshed_dev = bundle_list
+        .iter()
+        .zip(&cached)
+        .any(|(before, after)| published.contains(&before.root) && after.dev_source().is_some());
+    if cached == bundle_list && !refreshed_dev {
         prune_in_background(store, &pruning);
         return Ok(LeasedRegistry {
             registry,
@@ -840,6 +844,15 @@ pub fn cache_for_command_leased(
     rebuilt.load_from_bundles(&cached);
     prune_in_background(store, &pruning);
 
+    if refreshed_dev {
+        for name in [Some(command_name), env_override].into_iter().flatten() {
+            if registry.get(name).is_some() && rebuilt.get(name).is_none() {
+                return Err(crate::error::EnvoyError::EnvironmentBuild(format!(
+                    "Command {name:?} is no longer available after refreshing a development Bundle"
+                )));
+            }
+        }
+    }
     if rebuilt.get(command_name).is_some() || env_override.is_some() {
         Ok(LeasedRegistry {
             registry: rebuilt,
@@ -2044,6 +2057,69 @@ server:/export /home nfs4 rw 0 0
             cache_bundles(vec![namespaced], &needed, &store, &envoy_store::Quiet).unwrap();
         assert_eq!(bundles[0].bndlid(), "studio:actual");
         assert!(bundles[0].root.starts_with(store.root()));
+    }
+
+    #[test]
+    fn development_source_identity_must_match_its_discovered_identity() {
+        let temp = tempdir().unwrap();
+        let source = published(temp.path(), "gt", "tool", "dev");
+        fs::write(
+            source.root.join(".bundle"),
+            r#"{"bndlid":"gt:other","version":"dev"}"#,
+        )
+        .unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let needed = HashSet::from([source.root.clone()]);
+        let error = cache_bundles(vec![source], &needed, &store, &envoy_store::Quiet)
+            .expect_err("changed physical identity must be rejected");
+        assert!(error.to_string().contains("identity or version changed"));
+    }
+
+    #[test]
+    fn refreshing_a_cached_development_root_rebuilds_or_rejects_its_command() {
+        for remove in [false, true] {
+            let temp = tempdir().unwrap();
+            let source = published(temp.path(), "gt", "tool", "dev");
+            let commands = source.envoy_env().join("commands.json");
+            fs::write(&commands, r#"{"run":{"environment":[],"alias":["old"]}}"#).unwrap();
+            let source = BundleInfo::new(source.root, "tool".into(), "gt".into());
+            let mut registry = CommandRegistry::empty();
+            registry.load_from_bundles(std::slice::from_ref(&source));
+            let settings = CacheSettings {
+                root: temp.path().join("store"),
+                prune: false,
+                ..settings(&[])
+            };
+            let first =
+                cache_for_command_leased(registry, Some(vec![source]), "run", None, &settings)
+                    .unwrap();
+            let registry = first.registry.clone();
+            let bundles = first.bundles.clone();
+            drop(first);
+            fs::write(
+                commands,
+                if remove {
+                    "{}"
+                } else {
+                    r#"{"run":{"environment":[],"alias":["new"]}}"#
+                },
+            )
+            .unwrap();
+
+            let refreshed = cache_for_command_leased(registry, bundles, "run", None, &settings);
+            if remove {
+                assert!(
+                    refreshed.is_err(),
+                    "removed commands must not use a stale definition"
+                );
+            } else {
+                let refreshed = refreshed.unwrap();
+                assert_eq!(
+                    refreshed.registry.get("run").unwrap().alias,
+                    Some(vec!["new".into()])
+                );
+            }
+        }
     }
 
     #[test]

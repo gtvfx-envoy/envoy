@@ -414,6 +414,33 @@ fn cache_commands_explain_how_to_recover_a_missing_or_invalid_marker() {
     }
 }
 
+#[test]
+fn cache_clear_reports_damaged_identity_without_claiming_it_is_in_use() {
+    let scratch = ScratchDir::new("envoy_cache_bad_identity");
+    let (stack, _, _) = published_studio(&scratch);
+    let cache = scratch.path().join("cache");
+    base_command()
+        .arg("--stack")
+        .arg(&stack)
+        .arg("--noop")
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &cache)
+        .assert()
+        .success();
+    let entry = cache.join("bundles").join("gt").join("tool").join("v1.0.0");
+    fs::write(entry.join(".store").join("key.json"), "invalid").unwrap();
+
+    let result = base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "clear"])
+        .assert()
+        .failure();
+    assert!(stderr_text(&result).contains("Could not safely remove"));
+    assert!(!stdout_text(&result).contains("something is using"));
+    assert!(entry.exists());
+}
+
 /// All JSON files dropped under `dir`, sorted by filename (chronological,
 /// since telemetry file-drop names are timestamp-prefixed).
 fn telemetry_files_in(dir: &Path) -> Vec<PathBuf> {

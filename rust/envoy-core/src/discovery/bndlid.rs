@@ -52,26 +52,6 @@ pub fn resolve_bndlid(bndlid: &str) -> Result<PathBuf> {
             return Ok(candidate.clone());
         }
     }
-    for candidate in &candidates {
-        let mut versions = match std::fs::read_dir(candidate) {
-            Ok(entries) => entries
-                .flatten()
-                .filter_map(|entry| {
-                    let kind = entry.file_type().ok()?;
-                    (kind.is_dir()
-                        && entry.path().join(super::BUNDLE_ENV_DIR).is_dir()
-                        && super::bundle_identity(&entry.path()).bndlid() == bndlid)
-                        .then(|| entry.path())
-                })
-                .collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        };
-        versions.sort();
-        if let Some(version) = versions.into_iter().next() {
-            return Ok(super::util::resolve_input_path(&version));
-        }
-    }
-
     let root_strings = roots
         .iter()
         .map(|root| root.display().to_string())

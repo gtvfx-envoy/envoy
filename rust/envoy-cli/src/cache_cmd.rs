@@ -216,8 +216,8 @@ fn verify(settings: &CacheSettings) -> i32 {
         return 0;
     }
     eprintln!(
-        "{damaged} damaged. Delete a damaged entry's directory, or run 'envoy cache clear', \
-and envoy copies it again the next time it is needed."
+        "{damaged} damaged. Inspect the entries before removing them; 'envoy cache clear' \
+preserves entries it cannot identify safely."
     );
     1
 }
@@ -232,9 +232,9 @@ fn prune(settings: &CacheSettings, policy: PrunePolicy, dry_run: bool) -> i32 {
     };
 
     let report = store.prune(&PrunePolicy { dry_run, ..policy });
-    if report.removed.is_empty() {
+    if report.removed.is_empty() && report.in_use.is_empty() && report.failed.is_empty() {
         println!("Nothing to remove.");
-    } else {
+    } else if !report.removed.is_empty() {
         println!(
             "{} {} {} ({}):",
             if dry_run { "Would remove" } else { "Removed" },
@@ -251,6 +251,13 @@ fn prune(settings: &CacheSettings, policy: PrunePolicy, dry_run: bool) -> i32 {
         for key in &report.in_use {
             println!("  {key}");
         }
+    }
+    if !report.failed.is_empty() {
+        eprintln!("Could not safely remove:");
+        for (key, reason) in &report.failed {
+            eprintln!("  {key}: {reason}");
+        }
+        return 1;
     }
     0
 }

@@ -53,6 +53,12 @@ fails; stop that command and try again. With caching disabled, the Bundle
 runs directly from its source. On Linux and macOS, symbolic links in a `dev`
 Bundle must use relative targets that stay within the Bundle; absolute links
 and links resolving outside it are refused rather than cached incorrectly.
+An unresolved target containing `..` is also refused because its eventual
+destination cannot be established safely.
+
+If publication of a refreshed copy fails, Envoy attempts to restore the
+previous copy. If restoration also fails, it reports the preserved copy's
+location under `.recovery`; inspect it before removing or restoring it.
 
 The sidecar matches the exact Stack file and the published Bundle identities
 and versions resolved on the machine. It assumes published Bundle versions
@@ -194,7 +200,7 @@ en cache prune --dry-run      # what the cleanup below would remove
 en cache clear                # remove everything that is not in use
 ```
 
-`verify` compares each entry with what was recorded when it was copied: no file missing or added, and the sizes add up. It does not read file contents. Envoy preserves a directory whose identity cannot be verified rather than replacing it. Inspect it before removing a damaged entry or using `en cache clear`; the latter removes all entries that are not in use. Envoy copies a removed bundle again the next time it is needed.
+`verify` compares each entry with what was recorded when it was copied: no file missing or added, and the sizes add up. It does not read file contents. Envoy preserves a directory whose identity cannot be verified rather than replacing it. `en cache clear` reports entries it cannot safely remove separately from those in use; inspect them before removing them manually. Envoy copies a removed bundle again the next time it is needed.
 
 These commands work on the cache directory alone, so they are fast and need no stack.
 

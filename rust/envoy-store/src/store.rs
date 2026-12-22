@@ -26,6 +26,7 @@ const STORE_FILE: &str = "store.json";
 const BUNDLES_DIR: &str = "bundles";
 const STAGING_DIR: &str = ".staging";
 const TRASH_DIR: &str = ".trash";
+const RECOVERY_DIR: &str = ".recovery";
 const LOCKS_DIR: &str = "locks";
 const GROUP_MARKER: &str = "group";
 
@@ -156,6 +157,8 @@ pub struct PruneReport {
     pub removed: Vec<EntryKey>,
     /// Entries left because something is running from them.
     pub in_use: Vec<EntryKey>,
+    /// Entries left because they could not be safely removed.
+    pub failed: Vec<(EntryKey, String)>,
     /// Bytes recorded for the removed entries.
     pub freed_bytes: u64,
 }
@@ -266,17 +269,21 @@ impl Store {
                             format!("cannot safely upgrade this entry: {error}"),
                         ))
                     })?;
-                    if check_upgrade_entry_state(&version)? {
-                        keys.push((version.clone(), key.clone()));
-                    }
                     let destination = root.join(key.relative_dir());
+                    if destination != version && path_is_occupied(&destination)? {
+                        return Err(StoreError::CachePathConflict {
+                            key: key.to_string(),
+                            path: destination,
+                        });
+                    }
+                    if !check_upgrade_entry_state(&version)? {
+                        return Err(io_error(&version)(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "entry has no readable state; inspect it before upgrading",
+                        )));
+                    }
+                    keys.push((version.clone(), key.clone()));
                     if destination != version {
-                        if path_is_occupied(&destination)? {
-                            return Err(StoreError::CachePathConflict {
-                                key: key.to_string(),
-                                path: destination,
-                            });
-                        }
                         moves.push((version, destination));
                     }
                 }
@@ -422,7 +429,7 @@ impl Store {
     pub fn open_existing(root: impl Into<PathBuf>) -> Result<Option<Self>> {
         let root = root.into();
         if !root.join(STORE_FILE).is_file() {
-            if root.join(BUNDLES_DIR).exists() {
+            if has_existing_store_data(&root)? {
                 let marker = root.join(STORE_FILE);
                 return Err(StoreError::DamagedStoreMarker { path: marker });
             }
@@ -468,6 +475,14 @@ impl Store {
     fn lock_tree(&self) -> Result<LockFile> {
         let lock = LockFile::open(&self.locks_dir().join(".tree.lock"))?;
         while !lock.try_exclusive()? {
+            thread::sleep(LOCK_POLL);
+        }
+        Ok(lock)
+    }
+
+    fn lock_tree_shared(&self) -> Result<LockFile> {
+        let lock = LockFile::open(&self.locks_dir().join(".tree.lock"))?;
+        while !lock.try_shared()? {
             thread::sleep(LOCK_POLL);
         }
         Ok(lock)
@@ -738,12 +753,12 @@ impl Store {
                 announce(&mut announced, key, observer);
                 thread::sleep(LOCK_POLL);
             }
-            let cached = {
-                let _tree = self.lock_tree()?;
+            let (cached, existing) = {
+                let _tree = self.lock_tree_shared()?;
                 self.check_groups(key)?;
                 let entry = self.entry_path(key);
                 check_entry_identity(&entry, key)?;
-                self.lookup(key)
+                (self.lookup(key), path_is_occupied(&entry)?)
             };
             let current = cached.as_ref().is_some_and(|_| {
                 source_fingerprint.as_ref().is_none_or(|fingerprint| {
@@ -772,12 +787,12 @@ impl Store {
             }
             lock.unlock()?;
 
-            if validate_source.is_some() && cached.is_some() && !lock.try_exclusive()? {
+            if validate_source.is_some() && existing && !lock.try_exclusive()? {
                 return Err(StoreError::MutableInUse {
                     key: key.to_string(),
                 });
             }
-            if validate_source.is_some() && cached.is_some() {
+            if validate_source.is_some() && existing {
                 filled = Some(self.fill(key, source, observer, development)?);
                 lock.unlock()?;
                 continue;
@@ -882,17 +897,6 @@ impl Store {
                 found_bytes,
             });
         }
-        if let Some(development) = development {
-            (development.validate)(source).map_err(io_error(source))?;
-            let staged = crate::dev_fingerprint::fingerprint(staging).map_err(io_error(staging))?;
-            let current = crate::dev_fingerprint::fingerprint(source).map_err(io_error(source))?;
-            if staged != development.fingerprint || current != development.fingerprint {
-                return Err(StoreError::MutableSourceChanged {
-                    key: key.to_string(),
-                });
-            }
-        }
-
         state::write_state(
             staging,
             &EntryState {
@@ -909,6 +913,17 @@ impl Store {
         state::write_key(staging, key)?;
         if let Some(development) = development {
             state::write_dev_fingerprint(staging, development.fingerprint)?;
+        }
+        fill::apply_directory_permissions(source, staging, plan)?;
+        if let Some(development) = development {
+            (development.validate)(source).map_err(io_error(source))?;
+            let staged = crate::dev_fingerprint::fingerprint(staging).map_err(io_error(staging))?;
+            let current = crate::dev_fingerprint::fingerprint(source).map_err(io_error(source))?;
+            if staged != development.fingerprint || current != development.fingerprint {
+                return Err(StoreError::MutableSourceChanged {
+                    key: key.to_string(),
+                });
+            }
         }
 
         self.publish(key, staging)?;
@@ -963,7 +978,22 @@ impl Store {
                     path: entry,
                 });
             }
-            Some(self.move_to_trash(&entry)?)
+            let keep = state::state_dir(&entry).join("keep");
+            match fs::symlink_metadata(&keep) {
+                Ok(metadata) if metadata.file_type().is_file() => {
+                    let destination = state::state_dir(staging).join("keep");
+                    fs::copy(&keep, &destination).map_err(io_error(&keep))?;
+                }
+                Ok(_) => {
+                    return Err(io_error(&keep)(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "keep marker is not a regular file",
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&keep)(error)),
+            }
+            Some(self.move_to_recovery(&entry)?)
         } else {
             None
         };
@@ -974,11 +1004,24 @@ impl Store {
             }
             fill::rename_with_retry(staging, &entry).map_err(io_error(&entry))
         })();
+        if let Err(error) = result {
+            if let Some(retired) = &retired {
+                let rollback = restore_retired(retired, &entry);
+                if let Err(restore_error) = rollback {
+                    return Err(io_error(&entry)(io::Error::other(format!(
+                        "publication failed: {error}; previous entry is preserved at {} \
+                         because restoration failed: {restore_error}",
+                        retired.display()
+                    ))));
+                }
+            }
+            return Err(error);
+        }
         drop(_tree);
         if let Some(retired) = retired {
             delete(&retired);
         }
-        result
+        Ok(())
     }
 
     pub(crate) fn stage_group(&self, identity: &str) -> Result<PathBuf> {
@@ -1013,10 +1056,21 @@ impl Store {
     }
 
     fn move_to_trash(&self, directory: &Path) -> Result<PathBuf> {
-        let trash = self.trash_dir();
-        fs::create_dir_all(&trash).map_err(io_error(&trash))?;
+        self.move_to_retired(directory, &self.trash_dir())
+    }
 
-        let target = trash.join(unique_name());
+    fn move_to_recovery(&self, directory: &Path) -> Result<PathBuf> {
+        self.move_to_retired(directory, &self.root.join(RECOVERY_DIR))
+    }
+
+    fn move_to_retired(&self, directory: &Path, parent: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(parent).map_err(io_error(parent))?;
+        let target = loop {
+            let candidate = parent.join(unique_name());
+            if !path_is_occupied(&candidate)? {
+                break candidate;
+            }
+        };
         fill::rename_with_retry(directory, &target).map_err(io_error(directory))?;
         Ok(target)
     }
@@ -1340,7 +1394,7 @@ impl Store {
                 Ok(false) => report.in_use.push(info.key),
                 Err(error) => {
                     tracing::debug!(entry = %info.key, "Could not remove entry: {error}");
-                    report.in_use.push(info.key);
+                    report.failed.push((info.key, error.to_string()));
                 }
             }
         }
@@ -1370,25 +1424,28 @@ impl Store {
         }
 
         let _tree = self.lock_tree()?;
-        if self.check_groups(&info.key).is_err() {
-            lock.unlock()?;
-            return Ok(false);
-        }
+        self.check_groups(&info.key)?;
         if Self::group_marker(&info.path).is_file() {
-            lock.unlock()?;
-            return Ok(false);
+            return Err(StoreError::CachePathConflict {
+                key: info.key.to_string(),
+                path: info.path.clone(),
+            });
         }
         if read_state(&info.path).is_some_and(|state| state.format <= STORE_FORMAT)
             && state::read_key(&info.path).as_ref() != Some(&info.key)
         {
-            lock.unlock()?;
-            return Ok(false);
+            return Err(StoreError::CachePathConflict {
+                key: info.key.to_string(),
+                path: info.path.clone(),
+            });
         }
         if read_state(&info.path).is_none()
             && Self::contains_nested_metadata(&info.path).map_err(io_error(&info.path))?
         {
-            lock.unlock()?;
-            return Ok(false);
+            return Err(StoreError::CachePathConflict {
+                key: info.key.to_string(),
+                path: info.path.clone(),
+            });
         }
 
         // On Windows the rename fails while a process has a file open inside
@@ -1412,6 +1469,17 @@ impl Store {
         } else {
             Ok(false)
         }
+    }
+}
+
+pub(crate) fn restore_retired(retired: &Path, entry: &Path) -> io::Result<()> {
+    match path_is_occupied(entry) {
+        Ok(true) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the original path is occupied",
+        )),
+        Ok(false) => fill::rename_with_retry(retired, entry),
+        Err(error) => Err(io::Error::other(error.to_string())),
     }
 }
 
@@ -1469,6 +1537,15 @@ fn path_is_occupied(path: &Path) -> Result<bool> {
     }
 }
 
+fn has_existing_store_data(root: &Path) -> Result<bool> {
+    for name in [BUNDLES_DIR, REFUSED_DIR] {
+        if path_is_occupied(&root.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn initialize_store_marker(root: &Path, marker_path: &Path) -> Result<String> {
     let lock = LockFile::open(&root.join(LOCKS_DIR).join(".initialize.lock"))?;
     while !lock.try_exclusive()? {
@@ -1484,7 +1561,7 @@ fn initialize_store_marker(root: &Path, marker_path: &Path) -> Result<String> {
         }
         Err(error) => return Err(io_error(marker_path)(error)),
     }
-    if root.join(BUNDLES_DIR).exists() {
+    if has_existing_store_data(root)? {
         return Err(StoreError::DamagedStoreMarker {
             path: marker_path.to_path_buf(),
         });
@@ -1648,9 +1725,13 @@ fn checked_subdirectories(path: &Path) -> Result<Vec<PathBuf>> {
     let mut directories = Vec::new();
     for entry in entries {
         let entry = entry.map_err(io_error(path))?;
-        if entry.file_type().map_err(io_error(entry.path()))?.is_dir() {
-            directories.push(entry.path());
+        if !entry.file_type().map_err(io_error(entry.path()))?.is_dir() {
+            return Err(io_error(entry.path())(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unrecognized cache entry; inspect it before upgrading",
+            )));
         }
+        directories.push(entry.path());
     }
     directories.sort();
     Ok(directories)

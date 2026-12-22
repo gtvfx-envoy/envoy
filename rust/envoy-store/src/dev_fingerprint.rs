@@ -45,7 +45,18 @@ fn validate_link(
                     Err(invalid())
                 };
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && candidate.pop() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if link
+                    .target
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                {
+                    return Err(invalid());
+                }
+                if !candidate.pop() {
+                    return Err(error);
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -76,7 +87,7 @@ fn path(hash: &mut Sha256, value: &Path) {
 #[cfg(unix)]
 fn permissions(metadata: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o777
+    metadata.permissions().mode() & 0o7777
 }
 
 #[cfg(windows)]
@@ -150,9 +161,13 @@ pub(crate) fn fingerprint(source: &Path) -> io::Result<Vec<u8>> {
         Some(fs::canonicalize(source)?)
     };
     let mut hash = Sha256::new();
+    #[cfg(unix)]
+    hash.update(permissions(&fs::metadata(source)?).to_le_bytes());
     for directory in &plan.directories {
         hash.update(b"d");
         path(&mut hash, directory);
+        #[cfg(unix)]
+        hash.update(permissions(&fs::metadata(source.join(directory))?).to_le_bytes());
     }
     for link in &plan.links {
         #[cfg(unix)]

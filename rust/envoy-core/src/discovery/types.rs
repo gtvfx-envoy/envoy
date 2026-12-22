@@ -27,6 +27,7 @@ pub struct BundleInfo {
     compiled_inventory: Option<Vec<String>>,
     metadata_only_version: Option<String>,
     dev_source: Option<PathBuf>,
+    source_identity: String,
 }
 
 impl BundleInfo {
@@ -34,6 +35,7 @@ impl BundleInfo {
     pub fn new(root: PathBuf, name: String, namespace: String) -> Self {
         let envoy_env = root.join(super::BUNDLE_ENV_DIR);
         let env_files = Self::index_env_files_for(&envoy_env);
+        let source_identity = bundle_identity(&root).bndlid();
         let dev_source = fs::read_to_string(root.join(super::BUNDLE_MARKER_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -56,6 +58,7 @@ impl BundleInfo {
             compiled_inventory: None,
             metadata_only_version: None,
             dev_source,
+            source_identity,
         }
     }
 
@@ -99,6 +102,15 @@ impl BundleInfo {
         self.dev_source.as_deref()
     }
 
+    pub(crate) fn source_identity(&self) -> &str {
+        &self.source_identity
+    }
+
+    pub(crate) fn with_source_identity(mut self, identity: String) -> Self {
+        self.source_identity = identity;
+        self
+    }
+
     pub(crate) fn current_cache_version(&self) -> String {
         let version = Bundle::from_info(self.clone()).version();
         if self
@@ -122,6 +134,7 @@ impl BundleInfo {
     ) -> Self {
         let envoy_env = root.join(super::BUNDLE_ENV_DIR);
         let dev_source = (version == super::BUNDLE_DEV).then(|| root.clone());
+        let source_identity = format!("{namespace}:{name}");
         let mut bundle = Self {
             root,
             name,
@@ -132,6 +145,7 @@ impl BundleInfo {
             compiled_inventory: None,
             metadata_only_version: Some(version),
             dev_source,
+            source_identity,
         };
         bundle.set_compiled_metadata(contents, inventory);
         bundle
@@ -166,6 +180,7 @@ impl BundleInfo {
             .as_ref()
             .map_or(root == self.root, |source| source == &root);
         let mut bundle = Self::new(root, self.name.clone(), self.namespace.clone());
+        bundle.source_identity.clone_from(&self.source_identity);
         if !refreshes_source {
             bundle.dev_source.clone_from(&self.dev_source);
         }
@@ -273,11 +288,12 @@ impl Bundle {
         let spec_path = spec.as_ref();
         let raw_spec = spec_path.as_os_str().to_string_lossy().into_owned();
 
-        let (root, namespace, name) = if is_bndlid(&raw_spec) {
+        let (root, namespace, name, source_identity) = if is_bndlid(&raw_spec) {
             let (namespace, name) = parse_bndlid(&raw_spec)
                 .expect("bundle-id regex must parse after is_bndlid() succeeds");
-
-            (resolve_bndlid(&raw_spec)?, namespace, name)
+            let root = resolve_bndlid(&raw_spec)?;
+            let source_identity = bundle_identity(&root).bndlid();
+            (root, namespace, name, source_identity)
         } else {
             let root = resolve_input_path(spec_path);
             if !root.is_dir() {
@@ -295,15 +311,16 @@ impl Bundle {
             }
 
             let identity = bundle_identity(&root);
+            let source_identity = identity.bndlid();
             let namespace = namespace
                 .map(ToOwned::to_owned)
                 .unwrap_or(identity.namespace);
 
-            (root, namespace, identity.name)
+            (root, namespace, identity.name, source_identity)
         };
 
         Ok(Self {
-            info: BundleInfo::new(root, name, namespace),
+            info: BundleInfo::new(root, name, namespace).with_source_identity(source_identity),
         })
     }
 

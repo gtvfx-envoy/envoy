@@ -109,7 +109,9 @@ pub fn discover_bundles_for_root(root: &Path, max_depth: usize) -> Vec<BundleInf
         .filter(|candidate_path| validate_bundle(candidate_path))
         .map(|candidate_path| {
             let identity = bundle_identity(&candidate_path);
+            let source_identity = identity.bndlid();
             BundleInfo::new(candidate_path, identity.name, identity.namespace)
+                .with_source_identity(source_identity)
         })
         .collect()
 }
