@@ -26,12 +26,39 @@ fn validate_link(
     };
     let parent = link.relative.parent().unwrap_or_else(|| Path::new(""));
     let mut depth = parent.components().count();
+    let excluded = canonical_source.join(crate::state::STATE_DIR);
+    let mut prefix = source.join(parent);
     for component in link.target.components() {
         match component {
-            Component::Normal(_) => depth += 1,
+            Component::Normal(name) => {
+                if name == crate::state::STATE_DIR
+                    && fs::canonicalize(&prefix).is_ok_and(|parent| parent == canonical_source)
+                {
+                    return Err(invalid());
+                }
+                depth += 1;
+            }
             Component::CurDir => {}
             Component::ParentDir => depth = depth.checked_sub(1).ok_or_else(invalid)?,
             Component::RootDir | Component::Prefix(_) => return Err(invalid()),
+        }
+        prefix.push(component.as_os_str());
+        let mut existing = prefix.clone();
+        loop {
+            match fs::canonicalize(&existing) {
+                Ok(resolved) => {
+                    if !resolved.starts_with(canonical_source) || resolved.starts_with(&excluded) {
+                        return Err(invalid());
+                    }
+                    let suffix = prefix.strip_prefix(&existing).map_err(|_| invalid())?;
+                    if resolved.join(suffix).starts_with(&excluded) {
+                        return Err(invalid());
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound && existing.pop() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 

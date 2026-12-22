@@ -915,6 +915,56 @@ fn development_source_changing_during_copy_does_not_replace_cached_entry() {
 
 #[cfg(unix)]
 #[test]
+fn development_links_into_excluded_store_metadata_are_refused() {
+    use std::os::unix::fs::symlink;
+
+    for kind in ["direct", "missing", "indirect", "symlinked"] {
+        let fixture = fixture();
+        let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+        write(&fixture.source.join(".bundle"), r#"{"version":"dev"}"#);
+        let cached = fixture
+            .store
+            .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+            .unwrap();
+        let path = cached.path.clone();
+        drop(cached);
+
+        let metadata = fixture.source.join(".store");
+        if kind == "symlinked" {
+            fs::create_dir(fixture.source.join("metadata")).unwrap();
+            symlink("metadata", &metadata).unwrap();
+        } else {
+            fs::create_dir(&metadata).unwrap();
+        }
+        write(&metadata.join("payload"), "excluded");
+        let target = match kind {
+            "direct" | "symlinked" => PathBuf::from(".store").join("payload"),
+            "missing" => PathBuf::from(".store").join("missing"),
+            "indirect" => {
+                symlink(".store", fixture.source.join("alias")).unwrap();
+                PathBuf::from("alias").join("payload")
+            }
+            _ => unreachable!(),
+        };
+        symlink(target, fixture.source.join("link")).unwrap();
+
+        assert!(
+            fixture
+                .store
+                .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+                .is_err(),
+            "excluded {kind} link must fail"
+        );
+        assert!(fixture.store.lookup(&key).is_some());
+        assert_eq!(
+            fs::read_to_string(path.join("lib/a/one.py")).unwrap(),
+            "one"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn development_symlink_changes_refresh_the_entry() {
     use std::os::unix::fs::symlink;
 
