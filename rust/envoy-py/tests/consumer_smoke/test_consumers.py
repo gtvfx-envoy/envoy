@@ -125,7 +125,7 @@ def testGlobalsVscodeWrapperLaunchInjectsStack(tmp_path, monkeypatch):
 
 
 def test_devtools_cleanup_branches_spawn_kwargs_are_a_pre_existing_bug():
-    """``gt/devtools/py/cleanup_branches.py`` calls
+    """``gtvfx-envoy/devtools/py/cleanup_branches.py`` calls
     ``envoy.proc.spawn(cmd, pipeline='build', inheritenv=False, ...)``.
     Neither ``pipeline`` nor ``inheritenv`` are real ``subprocess.Popen``
     kwargs (the free ``spawn()`` function forwards ``**kwargs`` straight to
@@ -147,7 +147,7 @@ def test_devtools_cleanup_branches_spawn_kwargs_are_a_pre_existing_bug():
 
 
 def test_krita_wrapper_spawn_stream_pattern(tmp_path):
-    """``gt/krita/wrapper/py/gtvfx/krita/wrapper/__main__.py``'s real pattern:
+    """``gtvfx-envoy/krita/wrapper/py/gtvfx/krita/wrapper/__main__.py``'s real pattern:
     ``envoy.proc.spawn(cmd, env_override=..., stdout=PIPE, stderr=PIPE,
     creationflags=0)``, then streaming ``.stdout``/``.stderr`` line-by-line
     and checking ``.wait()``/``.returncode``.
@@ -201,7 +201,7 @@ def test_krita_wrapper_spawn_stream_pattern(tmp_path):
 
 
 def test_unreal_wrapper_environment_build_then_spawn_pattern(tmp_path):
-    """``gt/unreal/wrapper/py/gtvfx/unreal/wrapper/__main__.py``'s real pattern:
+    """``gtvfx-envoy/unreal/wrapper/py/gtvfx/unreal/wrapper/__main__.py``'s real pattern:
     ``envoy.proc.Environment(cmd, env_override=...)`` then ``.build()``
     (inspected before launch) followed by ``.spawn(args, stdout=PIPE,
     stderr=PIPE, creationflags=0)`` reusing the already-built environment,

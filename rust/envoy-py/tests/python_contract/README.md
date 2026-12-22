@@ -4,7 +4,7 @@ These files run the subset of `py/envoy/test_bundle`'s pytest suite that
 exercises only the **public** `py/envoy/__init__.py` API surface, against the
 compiled `envoy-py` (PyO3/maturin) wheel instead of the pure-Python
 `py/envoy` source. They exist to prove behavioral parity for the API surface
-that real consumers (`gt/globals`, `gt/devtools`, `gt/krita`, `gt/unreal`)
+that real consumers (`gtvfx-envoy/globals`, `gtvfx-envoy/devtools`, `gtvfx-envoy/krita`, `gtvfx-envoy/unreal`)
 actually depend on.
 
 ## Running
@@ -95,8 +95,8 @@ Popen-*compatible* (duck-typed: `.wait()`, `.communicate()`, `.pid`,
 `.returncode`, `.stdin`/`.stdout`/`.stderr`) object — not a real
 `subprocess.Popen` instance, so `isinstance(p, subprocess.Popen)` (as the
 original `py/envoy` test asserted, since its `spawn()` really did return a
-stdlib `Popen`) is `False` against the wheel. Real consumers (`gt/globals`,
-`gt/devtools`, `gt/krita`, `gt/unreal`) were checked and only use the
+stdlib `Popen`) is `False` against the wheel. Real consumers (`gtvfx-envoy/globals`,
+`gtvfx-envoy/devtools`, `gtvfx-envoy/krita`, `gtvfx-envoy/unreal`) were checked and only use the
 duck-typed surface, never `isinstance`, so this is accepted as a documented
 difference rather than fixed — genuinely subclassing `subprocess.Popen` from
 a PyO3 type is fragile/platform-specific (would require bypassing
