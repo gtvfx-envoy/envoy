@@ -573,8 +573,11 @@ mod tests {
         with_env_lock(|| {
             let temp = tempdir().unwrap();
             let root = temp.path().join("bundles");
+            fs::create_dir_all(&root).unwrap();
             let published = create_published_bundle(
                 &root
+                    .join("..")
+                    .join("bundles")
                     .join("envoy")
                     .join("one")
                     .join("two")
@@ -593,7 +596,11 @@ mod tests {
                 5,
             );
             let found = discover_bundles_from_roots(&[root.to_string_lossy().to_string()]);
-            assert!(found.iter().any(|bundle| bundle.root == published));
+            let bundle = found
+                .iter()
+                .find(|bundle| bundle.bndlid() == "envoy:one:two:three:four")
+                .expect("deep Bundle is discovered after an old cache");
+            assert_same_path(&bundle.root, &published);
         });
     }
 
