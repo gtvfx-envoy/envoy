@@ -187,6 +187,9 @@ mod tests {
     fn is_bndlid_matches_expected_examples() {
         assert!(is_bndlid("gt:pythoncore"));
         assert!(is_bndlid("tools_team:bundle-name"));
+        assert!(is_bndlid("envoy:ext:python"));
+        assert!(is_bndlid("envoy:one:two:three:four:five:six"));
+        assert!(!is_bndlid("envoy:ext::python"));
         assert!(!is_bndlid("g:pythoncore"));
         assert!(!is_bndlid("C:\\repo\\bundle"));
         assert!(!is_bndlid("1gt:pythoncore"));
@@ -383,11 +386,12 @@ mod tests {
             // `set_cache_entry_created_at`'s doc comment for why a real
             // sleep here would be flaky under parallel test load.
             let backdated = current_timestamp().saturating_sub(1);
-            set_cache_entry_created_at(&root_dirs, 5, backdated);
+            set_cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH, backdated);
 
             let second = discover_bundles_from_roots(&root_dirs);
-            let second_created_at = cache_entry_created_at(&root_dirs, 5)
-                .expect("cache entry should remain after cache hit");
+            let second_created_at =
+                cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH)
+                    .expect("cache entry should remain after cache hit");
 
             assert_eq!(namespaced_map(&first), namespaced_map(&second));
             assert_eq!(second_created_at, backdated);
@@ -458,11 +462,11 @@ mod tests {
             let manifest = load_discovery_cache_manifest();
             let first_key = discovery_cache_key(
                 &[crate::discovery::util::resolve_input_path(&first_root)],
-                5,
+                super::super::BUNDLE_DISCOVERY_DEPTH,
             );
             let second_key = discovery_cache_key(
                 &[crate::discovery::util::resolve_input_path(&second_root)],
-                5,
+                super::super::BUNDLE_DISCOVERY_DEPTH,
             );
 
             assert!(manifest.entries.contains_key(&first_key));
@@ -486,15 +490,17 @@ mod tests {
 
             let first = discover_bundles_from_roots(&root_dirs);
             assert_eq!(first.len(), 1);
-            let first_created_at = cache_entry_created_at(&root_dirs, 5)
-                .expect("cache entry should exist after first discovery");
+            let first_created_at =
+                cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH)
+                    .expect("cache entry should exist after first discovery");
 
             thread::sleep(Duration::from_secs(1));
             fs::remove_dir_all(checkout.join(".git")).expect("failed to remove .git");
 
             let second = discover_bundles_from_roots(&root_dirs);
-            let second_created_at = cache_entry_created_at(&root_dirs, 5)
-                .expect("cache entry should be refreshed after invalidation");
+            let second_created_at =
+                cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH)
+                    .expect("cache entry should be refreshed after invalidation");
 
             assert!(second.is_empty());
             assert!(second_created_at > first_created_at);
@@ -531,6 +537,63 @@ mod tests {
 
             let resolved = resolve_bndlid("tools:render").expect("published bundle should resolve");
             assert_same_path(&resolved, &published);
+        });
+    }
+
+    #[test]
+    fn resolves_and_discovers_deep_multisegment_published_ids() {
+        with_env_lock(|| {
+            let temp = tempdir().expect("temporary directory");
+            let published = create_published_bundle(
+                &temp
+                    .path()
+                    .join("envoy")
+                    .join("one")
+                    .join("two")
+                    .join("three")
+                    .join("four")
+                    .join("five"),
+                "v1.0",
+                json!({"bndlid": "envoy:one:two:three:four:five", "version": "v1.0"}),
+                &["global_env.json"],
+                None,
+            );
+            let roots = join_roots(&[temp.path()]);
+            let _roots_guard = EnvVarGuard::set(BUNDLE_ROOTS_VAR, Some(roots.as_os_str()));
+            let _cache_guard = EnvVarGuard::set(DISCOVERY_CACHE_DISABLE_VAR, Some(OsStr::new("1")));
+            let id = "envoy:one:two:three:four:five";
+            assert_same_path(&resolve_bndlid(id).unwrap(), &published);
+            let found = discover_bundles_from_roots(&[temp.path().to_string_lossy().to_string()]);
+            assert!(found.iter().any(|bundle| bundle.bndlid() == id));
+        });
+    }
+
+    #[test]
+    fn deep_discovery_does_not_reuse_an_old_shallow_cache() {
+        with_env_lock(|| {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("bundles");
+            let published = create_published_bundle(
+                &root
+                    .join("envoy")
+                    .join("one")
+                    .join("two")
+                    .join("three")
+                    .join("four"),
+                "v1",
+                json!({"bndlid": "envoy:one:two:three:four", "version": "v1"}),
+                &["global_env.json"],
+                None,
+            );
+            let _cache_root = set_discovery_cache_root(temp.path());
+            let _enabled = EnvVarGuard::set(DISCOVERY_CACHE_DISABLE_VAR, None);
+            crate::discovery::cache::store_cached_discovery_results(
+                std::slice::from_ref(&root),
+                &[],
+                5,
+            );
+            let found = discover_bundles_from_roots(&[root.to_string_lossy().to_string()]);
+            assert!(found.iter().any(|bundle| bundle.root == published));
         });
     }
 

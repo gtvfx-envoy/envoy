@@ -34,9 +34,30 @@ pub fn resolve_bndlid(bndlid: &str) -> Result<PathBuf> {
     let roots = split_root_dirs(&roots_str);
 
     for root in &roots {
-        let candidate = super::util::resolve_input_path(&root.join(&namespace).join(&name));
+        let candidate = super::util::resolve_input_path(
+            &root
+                .join(&namespace)
+                .join(PathBuf::from_iter(name.split(':'))),
+        );
         if candidate.is_dir() && candidate.join(super::BUNDLE_ENV_DIR).is_dir() {
             return Ok(candidate);
+        }
+        let mut versions = match std::fs::read_dir(&candidate) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| {
+                    let kind = entry.file_type().ok()?;
+                    (kind.is_dir()
+                        && entry.path().join(super::BUNDLE_ENV_DIR).is_dir()
+                        && super::bundle_identity(&entry.path()).bndlid() == bndlid)
+                        .then(|| entry.path())
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        versions.sort();
+        if let Some(version) = versions.into_iter().next() {
+            return Ok(super::util::resolve_input_path(&version));
         }
     }
 
@@ -75,7 +96,7 @@ pub fn bndlid_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
 
     REGEX.get_or_init(|| {
-        Regex::new(r"^([A-Za-z][A-Za-z0-9_]{1,19}):([A-Za-z][A-Za-z0-9_-]*)$")
+        Regex::new(r"^([A-Za-z][A-Za-z0-9_]{1,19}):([A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)$")
             .expect("bundle-id regex must compile")
     })
 }

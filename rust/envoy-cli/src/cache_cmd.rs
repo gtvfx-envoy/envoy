@@ -8,13 +8,15 @@ use std::time::SystemTime;
 use envoy_core::bundle_store::{
     existing_store, format_bytes, last_prune, missing_published_snapshot_bundles, on_network,
     open_store, summarize, warm, warm_command, CacheSettings, Health, LongPaths, PathCap,
-    ProgressPrinter, PrunePolicy, WarmReport,
+    ProgressPrinter, PrunePolicy, Store, WarmReport,
 };
 use envoy_core::commands::CommandRegistry;
 use envoy_core::discovery::BundleInfo;
 
 /// The actions `envoy cache` understands.
-const ACTIONS: [&str; 6] = ["status", "list", "verify", "prune", "warm", "clear"];
+const ACTIONS: [&str; 7] = [
+    "status", "list", "verify", "prune", "warm", "clear", "upgrade",
+];
 
 /// The cache action that `command` and `args` ask for, if they ask for one.
 ///
@@ -30,6 +32,26 @@ pub(crate) fn action<'a>(command: Option<&str>, args: &'a [String]) -> Option<&'
 
 /// Run a cache action that needs no stack: everything but `warm`.
 pub(crate) fn run_action(action: &str, options: &[String], settings: &CacheSettings) -> i32 {
+    if action == "upgrade" {
+        if options != ["--confirm-quiescent"] {
+            eprintln!("Error: stop all older Envoy processes, then run 'envoy cache upgrade --confirm-quiescent'");
+            return 1;
+        }
+        return match Store::upgrade(&settings.root, true) {
+            Ok(moved) => {
+                println!("Upgraded cache; normalized {moved} version directories.");
+                0
+            }
+            Err(error) => {
+                eprintln!("Error upgrading cache: {error}");
+                1
+            }
+        };
+    }
+    if let Err(error) = Store::open_existing(&settings.root) {
+        eprintln!("Error opening cache: {error}");
+        return 1;
+    }
     let takes_dry_run = matches!(action, "prune" | "clear");
     let dry_run = match options {
         [] => false,

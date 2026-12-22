@@ -5,16 +5,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{io_error, Result};
+use crate::key::EntryKey;
 
 /// Layout version of the store, recorded in `store.json` and in every entry.
 ///
 /// A store or entry with a larger number was written by a newer envoy and is
 /// left alone rather than reinterpreted.
-pub const STORE_FORMAT: u32 = 1;
+pub const STORE_FORMAT: u32 = 2;
 
 /// Directory inside an entry that holds the store's own bookkeeping.
 pub(crate) const STATE_DIR: &str = ".store";
 const STATE_FILE: &str = "state.json";
+const KEY_FILE: &str = "key.json";
+const DEV_FINGERPRINT_FILE: &str = "dev-fingerprint";
 const LAST_USED_FILE: &str = "last-used";
 const KEEP_FILE: &str = "keep";
 
@@ -75,9 +78,42 @@ pub(crate) fn read_state(entry: &Path) -> Option<EntryState> {
     serde_json::from_str(&text).ok()
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredKey {
+    namespace: String,
+    name: String,
+    version: String,
+}
+
+pub(crate) fn write_key(entry: &Path, key: &EntryKey) -> Result<()> {
+    let path = state_dir(entry).join(KEY_FILE);
+    let value = StoredKey {
+        namespace: key.namespace().to_string(),
+        name: key.name().to_string(),
+        version: key.version().to_string(),
+    };
+    let data = serde_json::to_vec(&value).expect("key serializes");
+    fs::write(&path, data).map_err(io_error(&path))
+}
+
+pub(crate) fn read_key(entry: &Path) -> Option<EntryKey> {
+    let data = fs::read(state_dir(entry).join(KEY_FILE)).ok()?;
+    let value: StoredKey = serde_json::from_slice(&data).ok()?;
+    EntryKey::new(&value.namespace, &value.name, &value.version).ok()
+}
+
+pub(crate) fn write_dev_fingerprint(entry: &Path, fingerprint: &[u8]) -> Result<()> {
+    let path = state_dir(entry).join(DEV_FINGERPRINT_FILE);
+    fs::write(&path, fingerprint).map_err(io_error(&path))
+}
+
+pub(crate) fn read_dev_fingerprint(entry: &Path) -> Option<Vec<u8>> {
+    fs::read(state_dir(entry).join(DEV_FINGERPRINT_FILE)).ok()
+}
+
 /// Return `true` when this envoy can run from the entry as it is.
 pub(crate) fn is_usable(state: &EntryState) -> bool {
-    state.complete && state.format == STORE_FORMAT
+    state.complete && (1..=STORE_FORMAT).contains(&state.format)
 }
 
 /// Return when the entry was last used.

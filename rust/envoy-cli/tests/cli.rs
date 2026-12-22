@@ -152,9 +152,9 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
         .env("ENVOY_CONFIG_ROOT", root.join("config"))
         .assert()
         .success();
-    assert!(compiled_cache.join("bundles/gt/tool/1.0.0").is_dir());
-    assert!(compiled_cache.join("bundles/gt/library/1.0.0").is_dir());
-    assert!(!compiled_cache.join("bundles/gt/settings/1.0.0").exists());
+    assert!(compiled_cache.join("bundles/gt/tool/v1.0.0").is_dir());
+    assert!(compiled_cache.join("bundles/gt/library/v1.0.0").is_dir());
+    assert!(!compiled_cache.join("bundles/gt/settings/v1.0.0").exists());
 
     let blocked_cache = root.join("blocked-snapshot-cache");
     fs::create_dir_all(&blocked_cache).expect("cache root");
@@ -179,7 +179,7 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
         .env("ENVOY_CONFIG_ROOT", root.join("config"))
         .assert()
         .success();
-    assert!(fallback_cache.join("bundles/gt/settings/1.0.0").is_dir());
+    assert!(fallback_cache.join("bundles/gt/settings/v1.0.0").is_dir());
 
     fs::write(stack.with_extension("estackc"), &sidecar).expect("restore sidecar");
     let assert = base_command()
@@ -216,7 +216,7 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
         .assert()
         .success();
     assert_eq!(stdout_text(&assert).trim(), "studio");
-    assert!(!compiled_cache.join("bundles/gt/settings/1.0.0").exists());
+    assert!(!compiled_cache.join("bundles/gt/settings/v1.0.0").exists());
 
     for args in [vec!["--noop", "run"], vec!["cache", "warm", "run"]] {
         base_command()
@@ -276,7 +276,7 @@ fn compiled_stack_warms_only_bundles_needed_by_the_command() {
 }
 
 #[test]
-fn mutable_dev_publish_runs_updated_environment_without_caching() {
+fn mutable_dev_publish_refreshes_cached_environment() {
     let scratch = ScratchDir::new("envoy_mutable_dev");
     let root = scratch.path();
     let dev = root.join("tool").join("dev");
@@ -333,8 +333,52 @@ fn mutable_dev_publish_runs_updated_environment_without_caching() {
             .success();
         assert_eq!(stdout_text(&assert).trim(), expected);
     }
-    assert!(root.join("cache/bundles/gt/globals/1.0").is_dir());
-    assert!(!root.join("cache/bundles/gt/tool/dev").exists());
+    assert!(root.join("cache/bundles/gt/globals/v1.0").is_dir());
+    assert!(root.join("cache/bundles/gt/tool/dev").is_dir());
+}
+
+#[test]
+fn cache_upgrade_requires_quiescence_confirmation_and_preserves_old_entries() {
+    let scratch = ScratchDir::new("envoy_cache_upgrade");
+    let root = scratch.path();
+    let cache = root.join("cache");
+    let old = cache.join("bundles").join("gt").join("tool").join("1.0");
+    fs::create_dir_all(old.join(".store")).unwrap();
+    fs::write(
+        cache.join("store.json"),
+        r#"{"format":1,"created_by":"old"}"#,
+    )
+    .unwrap();
+    fs::write(
+        old.join(".store").join("state.json"),
+        r#"{"format":1,"complete":true,"bytes":3,"files":1,"source":"old","filled_at":0,"created_by":"old"}"#,
+    )
+    .unwrap();
+    fs::write(old.join("tool.txt"), "old").unwrap();
+
+    let status = base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "status"])
+        .assert()
+        .failure();
+    assert!(stderr_text(&status).contains("upgrade"));
+    base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "upgrade"])
+        .assert()
+        .failure();
+    assert!(old.is_dir());
+    base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "upgrade", "--confirm-quiescent"])
+        .assert()
+        .success();
+    let new = cache.join("bundles").join("gt").join("tool").join("v1.0");
+    assert_eq!(fs::read_to_string(new.join("tool.txt")).unwrap(), "old");
+    assert!(!old.exists());
 }
 
 /// All JSON files dropped under `dir`, sorted by filename (chronological,
@@ -860,7 +904,7 @@ fn a_command_runs_from_a_cached_copy_of_only_the_bundles_it_uses() {
     );
     assert!(!ran_from(&first, &tool), "stdout was:\n{shown}");
     assert!(stderr_text(&first).contains("caching gt:tool@1.0.0"));
-    assert!(cache_root.join("bundles/gt/tool/1.0.0/.envoy").is_dir());
+    assert!(cache_root.join("bundles/gt/tool/v1.0.0/.envoy").is_dir());
     assert!(
         !cache_root.join("bundles/gt/extra").exists(),
         "a bundle the command does not use is not worth copying"
@@ -873,6 +917,59 @@ fn a_command_runs_from_a_cached_copy_of_only_the_bundles_it_uses() {
         stderr_text(&second)
     );
     assert!(stdout_text(&second).contains(&cache_root.display().to_string()));
+}
+
+#[test]
+fn a_hierarchical_bundle_runs_from_its_matching_cache_path() {
+    let scratch = ScratchDir::new("envoy_hierarchical_cache");
+    let root = scratch.path();
+    let source = root.join("share").join("tool");
+    write_published_tool(&source, "tool", "3.11.9");
+    fs::write(
+        source.join(".bundle"),
+        r#"{"bndlid":"envoy:ext:python:tools","version":"3.11.9"}"#,
+    )
+    .unwrap();
+    let stack = root.join("studio.estack");
+    write_stack_of(&stack, &[&source]);
+    let cache = root.join("cache");
+    let entry = cache
+        .join("bundles")
+        .join("envoy")
+        .join("ext")
+        .join("python")
+        .join("tools")
+        .join("v3.11.9");
+
+    let run = base_command()
+        .arg("--stack")
+        .arg(&stack)
+        .arg("show")
+        .env("ENVOY_CACHE", "on")
+        .env("ENVOY_CACHE_ROOT", &cache)
+        .assert()
+        .success();
+    assert!(ran_from(&run, &entry), "stdout was: {}", stdout_text(&run));
+    let listed = base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "list"])
+        .assert()
+        .success();
+    assert!(stdout_text(&listed).contains("envoy:ext:python:tools@3.11.9"));
+    base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "verify"])
+        .assert()
+        .success();
+    base_command()
+        .arg("--cache-root")
+        .arg(&cache)
+        .args(["cache", "clear"])
+        .assert()
+        .success();
+    assert!(!entry.exists());
 }
 
 #[test]
@@ -1075,7 +1172,7 @@ fn an_offline_start_never_cleans_up_the_cache() {
         .join("bundles")
         .join("gt")
         .join("extra")
-        .join("2.0.0");
+        .join("v2.0.0");
     assert!(unused.is_dir(), "the whole stack was copied");
     fs::remove_dir_all(&share).expect("the share should be removed");
 
@@ -1256,7 +1353,7 @@ fn cache_actions_report_and_clean_up_without_a_stack() {
         .success();
     assert!(stdout_text(&verify).contains("ok       gt:tool@1.0.0"));
 
-    let cached_file = cache_root.join("bundles/gt/tool/1.0.0/.envoy/show_env.json");
+    let cached_file = cache_root.join("bundles/gt/tool/v1.0.0/.envoy/show_env.json");
     fs::remove_file(&cached_file).expect("a cached file should be removable");
     let damaged = caching_command(&cache_root)
         .args(["cache", "verify"])
@@ -1269,14 +1366,14 @@ fn cache_actions_report_and_clean_up_without_a_stack() {
         .assert()
         .success();
     assert!(stdout_text(&dry_run).contains("Would remove 1 entry"));
-    assert!(cache_root.join("bundles/gt/tool/1.0.0").is_dir());
+    assert!(cache_root.join("bundles/gt/tool/v1.0.0").is_dir());
 
     let clear = caching_command(&cache_root)
         .args(["cache", "clear"])
         .assert()
         .success();
     assert!(stdout_text(&clear).contains("Removed 1 entry"));
-    assert!(!cache_root.join("bundles/gt/tool/1.0.0").exists());
+    assert!(!cache_root.join("bundles/gt/tool/v1.0.0").exists());
 }
 
 #[test]
@@ -1364,7 +1461,7 @@ fn a_bundle_deeper_than_the_path_cap_runs_from_its_source_until_the_cap_is_lifte
         "it runs from the share, stdout was:\n{}",
         stdout_text(&capped)
     );
-    assert!(!cache_root.join("bundles/gt/tool/1.0.0").exists());
+    assert!(!cache_root.join("bundles/gt/tool/v1.0.0").exists());
 
     // The refusal is remembered, so the next run does not say it again.
     let again = run(Some("40"));
@@ -1393,7 +1490,7 @@ fn a_bundle_deeper_than_the_path_cap_runs_from_its_source_until_the_cap_is_lifte
         "stderr was:\n{}",
         stderr_text(&lifted)
     );
-    assert!(cache_root.join("bundles/gt/tool/1.0.0/.envoy").is_dir());
+    assert!(cache_root.join("bundles/gt/tool/v1.0.0/.envoy").is_dir());
 }
 
 #[test]
@@ -1427,9 +1524,9 @@ fn noop_warms_the_whole_stack_and_runs_nothing() {
 
     let stdout = stdout_text(&assert);
     assert!(stdout.contains("Copied 2 bundles"), "stdout was:\n{stdout}");
-    assert!(cache_root.join("bundles/gt/tool/1.0.0").is_dir());
+    assert!(cache_root.join("bundles/gt/tool/v1.0.0").is_dir());
     assert!(
-        cache_root.join("bundles/gt/extra/2.0.0").is_dir(),
+        cache_root.join("bundles/gt/extra/v2.0.0").is_dir(),
         "a bundle no command needs is still warmed when none is named"
     );
 
@@ -1456,7 +1553,7 @@ fn noop_with_a_command_warms_only_what_it_needs() {
         .assert()
         .success();
 
-    assert!(cache_root.join("bundles/gt/tool/1.0.0").is_dir());
+    assert!(cache_root.join("bundles/gt/tool/v1.0.0").is_dir());
     assert!(!cache_root.join("bundles/gt/extra").exists());
 
     let missing = caching_command(&cache_root)
@@ -1502,7 +1599,7 @@ fn flags_override_the_environment_for_one_run() {
         .assert()
         .success();
 
-    assert!(cache_root.join("bundles/gt/tool/1.0.0").is_dir());
+    assert!(cache_root.join("bundles/gt/tool/v1.0.0").is_dir());
     assert!(
         !cache_root.join("last-prune").exists(),
         "--no-prune must leave the background prune alone"

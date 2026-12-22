@@ -26,6 +26,7 @@ pub struct BundleInfo {
     compiled_env: HashMap<String, String>,
     compiled_inventory: Option<Vec<String>>,
     metadata_only_version: Option<String>,
+    dev_source: Option<PathBuf>,
 }
 
 impl BundleInfo {
@@ -33,6 +34,17 @@ impl BundleInfo {
     pub fn new(root: PathBuf, name: String, namespace: String) -> Self {
         let envoy_env = root.join(super::BUNDLE_ENV_DIR);
         let env_files = Self::index_env_files_for(&envoy_env);
+        let dev_source = fs::read_to_string(root.join(super::BUNDLE_MARKER_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .filter(|version| version == super::BUNDLE_DEV)
+            .map(|_| root.clone());
 
         Self {
             root,
@@ -43,6 +55,7 @@ impl BundleInfo {
             compiled_env: HashMap::new(),
             compiled_inventory: None,
             metadata_only_version: None,
+            dev_source,
         }
     }
 
@@ -82,6 +95,10 @@ impl BundleInfo {
         self.metadata_only_version.is_some()
     }
 
+    pub(crate) fn dev_source(&self) -> Option<&Path> {
+        self.dev_source.as_deref()
+    }
+
     pub(crate) fn from_compiled_snapshot(
         root: PathBuf,
         name: String,
@@ -91,6 +108,7 @@ impl BundleInfo {
         inventory: Vec<String>,
     ) -> Self {
         let envoy_env = root.join(super::BUNDLE_ENV_DIR);
+        let dev_source = (version == super::BUNDLE_DEV).then(|| root.clone());
         let mut bundle = Self {
             root,
             name,
@@ -100,6 +118,7 @@ impl BundleInfo {
             compiled_env: HashMap::new(),
             compiled_inventory: None,
             metadata_only_version: Some(version),
+            dev_source,
         };
         bundle.set_compiled_metadata(contents, inventory);
         bundle
@@ -130,6 +149,7 @@ impl BundleInfo {
     /// Return this Bundle with a different root, preserving compiled metadata.
     pub(crate) fn at_root(&self, root: PathBuf) -> Self {
         let mut bundle = Self::new(root, self.name.clone(), self.namespace.clone());
+        bundle.dev_source.clone_from(&self.dev_source);
         if let Some(inventory) = &self.compiled_inventory {
             bundle.set_compiled_metadata(self.compiled_env.clone(), inventory.clone());
         }

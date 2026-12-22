@@ -232,7 +232,8 @@ impl Stack {
             )));
         };
 
-        let store = Store::open_existing(cache_root).ok().flatten();
+        let store = Store::open_existing(cache_root)
+            .map_err(|error| EnvoyError::Validation(error.to_string()))?;
         let mut entries = Vec::new();
         let mut unavailable = Vec::new();
         for saved in &snapshot.bundles {
@@ -245,6 +246,12 @@ impl Stack {
                         bundle,
                         metadata: saved.metadata.clone(),
                     });
+                }
+                None if saved.version.as_deref() == Some(crate::discovery::BUNDLE_DEV) => {
+                    return Err(EnvoyError::Validation(format!(
+                        "Development Bundle {} requires its source, which is unavailable",
+                        saved.label()
+                    )));
                 }
                 None => unavailable.push(saved.label()),
             }
@@ -1530,7 +1537,7 @@ mod tests {
         assert!(info.unavailable.is_empty(), "{:?}", info.unavailable);
         let bundles = offline.bundle_infos().expect("bundles should load");
         assert!(
-            bundles[0].root.ends_with("3.11.9-envoy.3"),
+            bundles[0].root.ends_with("v3.11.9-envoy.3"),
             "the newest version it ran: {:?}",
             bundles[0].root
         );

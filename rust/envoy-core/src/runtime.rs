@@ -26,7 +26,7 @@ use crate::bundle_cache::BundleCache;
 use crate::commands::{find_commands_file, CommandDefinition, CommandRegistry};
 use crate::discovery::{
     discover_bundles_auto_with, discover_bundles_from_roots, is_published_bundle, validate_bundle,
-    Bundle, BundleInfo, BUNDLE_CHECKOUT, BUNDLE_DEV, BUNDLE_ENV_DIR,
+    Bundle, BundleInfo, BUNDLE_CHECKOUT, BUNDLE_ENV_DIR,
 };
 use crate::environment::EnvironmentManager;
 use crate::error::{EnvoyError, Result};
@@ -241,9 +241,7 @@ pub fn resolve_cached_bundles(
 
     for bundle in bundles {
         // Never substitute a developer's own checkout for a cached copy.
-        if !is_published_bundle(&bundle.root)
-            || Bundle::from_info(bundle.clone()).version() == BUNDLE_DEV
-        {
+        if !is_published_bundle(&bundle.root) || bundle.dev_source().is_some() {
             resolved_bundles.push(bundle);
             continue;
         }

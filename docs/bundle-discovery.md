@@ -71,7 +71,10 @@ Set `ENVOY_BNDL_ROOTS` to a semicolon-separated list of root directories. Envoy 
 ```
 
 !!! note
-    The scan walks up to 5 directory levels deep per root. Point roots at the repository workspace (e.g. `R:/repo/gtvfx-envoy`).
+    The scan traverses directories at any depth until it reaches a Bundle or
+    checkout. Broad roots may take longer to scan; point roots at the relevant
+    repository workspace or Bundle tree. Discovery results are cached briefly,
+    so a change deep in a root may take a few seconds to appear.
 
 ## The `.bundle` Marker File
 

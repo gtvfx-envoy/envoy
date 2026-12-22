@@ -1,6 +1,7 @@
 use clap::{ArgAction, CommandFactory, Parser};
 
-const AFTER_HELP: &str = "Cache management: envoy cache status|list|verify|prune|warm|clear\n\
+const AFTER_HELP: &str =
+    "Cache management: envoy cache status|list|verify|prune|warm|clear|upgrade\n\
 Legacy compatibility aliases: -cf, -sc, -gc, -lc, -ic";
 
 /// Maximum length, in Unicode scalar values (not bytes), for a `--tag`

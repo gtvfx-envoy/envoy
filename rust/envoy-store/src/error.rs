@@ -35,9 +35,27 @@ pub enum StoreError {
         supported: u32,
     },
 
+    /// An older cache must be upgraded with all older Envoy processes stopped.
+    #[error("the store at {path} needs an upgrade; stop all older Envoy processes, then run `envoy cache upgrade --confirm-quiescent`")]
+    UpgradeRequired { path: PathBuf },
+
     /// The source is not a directory.
     #[error("the source of {key} is not a directory: {path}")]
     InvalidSource { key: String, path: PathBuf },
+
+    /// A cache path is occupied by a different or unidentified entry.
+    #[error(
+        "cannot cache {key}: the path at {path} is occupied by a different or unidentified entry"
+    )]
+    CachePathConflict { key: String, path: PathBuf },
+
+    /// A mutable cache entry cannot be refreshed while another process uses it.
+    #[error("cannot refresh {key}: its cached development Bundle is in use")]
+    MutableInUse { key: String },
+
+    /// A development source changed while it was being copied.
+    #[error("cannot cache {key}: the development source changed during copying")]
+    MutableSourceChanged { key: String },
 
     /// The longest path in the entry would not fit under the store root.
     ///

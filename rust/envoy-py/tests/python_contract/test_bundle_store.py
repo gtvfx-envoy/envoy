@@ -76,6 +76,33 @@ def testCachingCanBeSwitchedOffForTheApi(share, tmp_path, monkeypatch):
     assert not (tmp_path / "cache").exists()
 
 
+def testHierarchicalBundleUsesMatchingCachePath(share, tmp_path):
+    """A multi-segment Bundle ID is reflected in the cached path."""
+    bundle = share / "tool" / "1.0.0"
+    (bundle / ".bundle").write_text(
+        json.dumps({"bndlid": "envoy:ext:python:tools", "version": "1.0.0"}),
+        encoding="utf-8",
+    )
+
+    env = envoy.getEnvironment("show", bundle_roots=[str(share)])
+
+    expected = tmp_path / "cache" / "bundles" / "envoy" / "ext" / "python" / "tools" / "v1.0.0"
+    assert Path(env["SHOWN_ROOT"]).resolve() == expected.resolve()
+
+
+def testChangedDevelopmentBundleInUseRaisesAnError(share):
+    """The Python API does not silently use a stale in-use development Bundle."""
+    bundle = share / "tool" / "1.0.0"
+    (bundle / ".bundle").write_text(
+        json.dumps({"bndlid": "gt:tool", "version": "dev"}), encoding="utf-8"
+    )
+    envoy.getEnvironment("show", bundle_roots=[str(share)])
+    (bundle / "changed.txt").write_text("new", encoding="utf-8")
+
+    with pytest.raises(envoy.EnvironmentBuildError, match="in use"):
+        envoy.getEnvironment("show", bundle_roots=[str(share)])
+
+
 def testCompiledStackEnvironmentAndDiagnostics(tmp_path, monkeypatch):
     """The Python API uses compiled metadata without caching a static-only bundle."""
     bundle = _makePublishedBundle(tmp_path / "share", "tool", "1.0.0")
@@ -124,5 +151,5 @@ def testCompiledStackEnvironmentAndDiagnostics(tmp_path, monkeypatch):
 
     env = envoy.getEnvironment("show")
     assert env["PROJECT"] == "studio"
-    assert (tmp_path / "cache" / "bundles" / "gt" / "tool" / "1.0.0").is_dir()
-    assert not (tmp_path / "cache" / "bundles" / "gt" / "settings" / "1.0.0").exists()
+    assert (tmp_path / "cache" / "bundles" / "gt" / "tool" / "v1.0.0").is_dir()
+    assert not (tmp_path / "cache" / "bundles" / "gt" / "settings" / "v1.0.0").exists()

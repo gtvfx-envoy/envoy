@@ -245,15 +245,20 @@ pub fn contributing_roots(
 ///
 /// Anything that cannot be cached stays where it is: a checkout, a bundle that
 /// is not needed, a bundle whose marker has no usable version, or one the
-/// store failed to copy. A failure costs one warning, never the run.
+/// store failed to copy. Immutable bundles fall back to their source; a
+/// mutable development bundle that cannot be cached returns an error.
 pub fn cache_bundles(
     bundles: Vec<BundleInfo>,
     needed: &HashSet<PathBuf>,
     store: &Store,
     observer: &dyn Observer,
-) -> Vec<BundleInfo> {
+) -> crate::error::Result<Vec<BundleInfo>> {
     let published = published_roots(&bundles, needed);
-    cache_published(bundles, &published, store, observer)
+    let (bundles, leases) = cache_published(bundles, &published, store, observer)?;
+    for lease in leases {
+        hold(lease);
+    }
+    Ok(bundles)
 }
 
 /// The roots among `needed` that belong to published bundles, the only ones
@@ -264,8 +269,7 @@ fn published_roots(bundles: &[BundleInfo], needed: &HashSet<PathBuf>) -> HashSet
         .filter(|bundle| {
             needed.contains(&bundle.root)
                 && !bundle.is_metadata_only()
-                && is_published_bundle(&bundle.root)
-                && Bundle::from_info((*bundle).clone()).version() != BUNDLE_DEV
+                && (bundle.dev_source().is_some() || is_published_bundle(&bundle.root))
         })
         .map(|bundle| bundle.root.clone())
         .collect()
@@ -276,14 +280,34 @@ fn cache_published(
     published: &HashSet<PathBuf>,
     store: &Store,
     observer: &dyn Observer,
-) -> Vec<BundleInfo> {
-    in_parallel(bundles, PARALLEL_FILLS, |bundle| {
+) -> crate::error::Result<(Vec<BundleInfo>, Vec<Lease>)> {
+    let results = in_parallel(bundles, PARALLEL_FILLS, |bundle| {
         if published.contains(&bundle.root) {
-            cache_one(bundle, store, observer)
+            let mutable = bundle.dev_source().is_some();
+            let offered = offer(bundle, store, observer);
+            if mutable {
+                if let Err(Stay::Failed(reason) | Stay::NotCacheable(reason)) = &offered.result {
+                    return Err(crate::error::EnvoyError::EnvironmentBuild(format!(
+                        "Could not cache {}: {reason}",
+                        offered.label
+                    )));
+                }
+            }
+            Ok((offered.bundle, offered.lease))
         } else {
-            bundle
+            Ok((bundle, None))
         }
-    })
+    });
+    let mut bundles = Vec::with_capacity(results.len());
+    let mut leases = Vec::new();
+    for result in results {
+        let (bundle, lease) = result?;
+        bundles.push(bundle);
+        if let Some(lease) = lease {
+            leases.push(lease);
+        }
+    }
+    Ok((bundles, leases))
 }
 
 /// Run `work` on every item with up to `workers` at once, and return the
@@ -337,11 +361,6 @@ where
 
 const NO_MARKER: &str = "it has no .bundle marker (a checkout or an unpublished bundle)";
 const NO_VERSION: &str = "its .bundle marker states no version";
-const MUTABLE_DEV: &str = "development Bundles are mutable and run from their source";
-
-fn cache_one(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> BundleInfo {
-    offer(bundle, store, observer).bundle
-}
 
 /// What happened when a bundle was offered to the store.
 struct Offered {
@@ -350,6 +369,7 @@ struct Offered {
     /// `namespace:name@version`, or `namespace:name` when there is no version.
     label: String,
     result: Result<Outcome, Stay>,
+    lease: Option<Lease>,
 }
 
 /// Why a bundle stayed where it is.
@@ -373,20 +393,18 @@ fn warn(observer: &dyn Observer, bndlid: &str, message: String) {
 fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered {
     let bndlid = bundle.bndlid();
 
-    let version = Bundle::from_info(bundle.clone()).version();
-    if version == BUNDLE_DEV {
-        return Offered {
-            bundle,
-            label: format!("{bndlid}@{version}"),
-            result: Err(Stay::NotCacheable(MUTABLE_DEV.to_string())),
-        };
-    }
+    let version = if bundle.dev_source().is_some() {
+        BUNDLE_DEV.to_string()
+    } else {
+        Bundle::from_info(bundle.clone()).version()
+    };
     if version == BUNDLE_CHECKOUT {
         tracing::debug!(bundle_id = %bndlid, "Not cached: {NO_VERSION}");
         return Offered {
             bundle,
             label: bndlid,
             result: Err(Stay::NotCacheable(NO_VERSION.to_string())),
+            lease: None,
         };
     }
     let key = match EntryKey::new(&bundle.namespace, &bundle.name, &version) {
@@ -397,24 +415,48 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                 bundle,
                 label: bndlid,
                 result: Err(Stay::NotCacheable(error.to_string())),
+                lease: None,
             };
         }
     };
     let label = key.to_string();
 
-    match store.ensure(&key, &bundle.root, observer) {
+    let ensured = if version == BUNDLE_DEV {
+        let source = bundle.dev_source().unwrap_or(&bundle.root);
+        store.ensure_development(&key, source, observer, &|source| {
+            let current = Bundle::new(source, None)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if current.bndlid() != bndlid || current.version() != BUNDLE_DEV {
+                return Err(std::io::Error::other(
+                    "development Bundle identity or version changed",
+                ));
+            }
+            Ok(())
+        })
+    } else {
+        store.ensure(&key, &bundle.root, observer)
+    };
+    match ensured {
         Ok(ensured) => {
             if let Outcome::Filled { elapsed, bytes, .. } = ensured.outcome {
                 observer.cached(&key, bytes, elapsed);
             }
-            hold(ensured.lease);
             Offered {
                 bundle: bundle.at_root(ensured.path),
                 label,
                 result: Ok(ensured.outcome),
+                lease: Some(ensured.lease),
             }
         }
         Err(error) => {
+            if version == BUNDLE_DEV {
+                return Offered {
+                    bundle,
+                    label,
+                    result: Err(Stay::Failed(error.to_string())),
+                    lease: None,
+                };
+            }
             match error {
                 // Reported on an earlier run; the bundle still runs from its source.
                 StoreError::PathTooLong {
@@ -446,6 +488,7 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                 bundle,
                 label,
                 result: Err(Stay::Failed(error.to_string())),
+                lease: None,
             }
         }
     }
@@ -503,11 +546,12 @@ pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> W
                         bundle,
                         label: format!("{bndlid}@{version}"),
                         result: Err(Stay::Failed(reason)),
+                        lease: None,
                     })
                 }
             };
         }
-        if is_published_bundle(&bundle.root) {
+        if bundle.dev_source().is_some() || is_published_bundle(&bundle.root) {
             Ok(offer(bundle, store, observer))
         } else {
             Err(bundle.bndlid())
@@ -528,6 +572,9 @@ pub fn warm(bundles: &[BundleInfo], store: &Store, observer: &dyn Observer) -> W
             Ok(Outcome::Filled { bytes, .. }) => {
                 report.filled.push(offered.label);
                 report.filled_bytes += bytes;
+            }
+            Err(Stay::NotCacheable(reason)) if offered.bundle.dev_source().is_some() => {
+                report.failed.push((offered.label, reason));
             }
             Err(Stay::NotCacheable(reason)) => report.not_cacheable.push((offered.label, reason)),
             Err(Stay::Failed(reason)) => report.failed.push((offered.label, reason)),
@@ -571,13 +618,10 @@ pub enum Standing {
 /// Work out how `bundle` stands with `store`, without copying or creating
 /// anything. Pass `None` when the store does not exist yet.
 pub fn standing(bundle: &BundleInfo, store: Option<&Store>) -> Standing {
-    if !is_published_bundle(&bundle.root) {
+    if bundle.dev_source().is_none() && !is_published_bundle(&bundle.root) {
         return Standing::NotCacheable(NO_MARKER.to_string());
     }
     let version = Bundle::from_info(bundle.clone()).version();
-    if version == BUNDLE_DEV {
-        return Standing::NotCacheable(MUTABLE_DEV.to_string());
-    }
     if version == BUNDLE_CHECKOUT {
         return Standing::NotCacheable(NO_VERSION.to_string());
     }
@@ -651,42 +695,49 @@ pub fn load_registry_for_run_with(
     let snapshots = settings.enabled.then_some(settings.root.as_path());
     let (registry, bundles) =
         crate::runtime::load_registry_with_snapshots(bundle_roots, commands_file, None, snapshots)?;
-    Ok(cache_for_command(
-        registry,
-        bundles,
-        command,
-        env_override,
-        settings,
-    ))
+    cache_for_command(registry, bundles, command, env_override, settings)
 }
 
 /// Run the bundles `command_name` needs from the local store.
 ///
 /// Returns the registry and bundles to run with. They are returned unchanged
-/// when caching is off, the store cannot be opened, or nothing needed caching.
-/// A run that needs only checkouts and unpublished bundles never touches the
-/// store, so it is not even created for someone who has no use for it.
+/// when caching is off or nothing needed caching. If the store cannot be
+/// opened, immutable bundles remain at their sources; a required development
+/// bundle returns an error. Runs needing only checkouts and unpublished
+/// bundles do not create the store.
 pub fn cache_for_command(
     registry: CommandRegistry,
     bundles: Option<Vec<BundleInfo>>,
     command_name: &str,
     env_override: Option<&str>,
     settings: &CacheSettings,
-) -> (CommandRegistry, Option<Vec<BundleInfo>>) {
+) -> crate::error::Result<(CommandRegistry, Option<Vec<BundleInfo>>)> {
     let Some(bundle_list) = bundles else {
-        return (registry, None);
+        return Ok((registry, None));
     };
     if !settings.enabled {
-        return (registry, Some(bundle_list));
+        return Ok((registry, Some(bundle_list)));
     }
 
     let needed = contributing_roots(&registry, command_name, env_override, &bundle_list);
     let published = published_roots(&bundle_list, &needed);
     if published.is_empty() {
-        return (registry, Some(bundle_list));
+        return Ok((registry, Some(bundle_list)));
     }
-    let Some(store) = open_store(settings) else {
-        return (registry, Some(bundle_list));
+    let has_dev = bundle_list
+        .iter()
+        .any(|bundle| published.contains(&bundle.root) && bundle.dev_source().is_some());
+    let store = match Store::open(&settings.root) {
+        Ok(store) => store,
+        Err(error) if has_dev => {
+            return Err(crate::error::EnvoyError::EnvironmentBuild(format!(
+                "Could not open development Bundle cache: {error}"
+            )))
+        }
+        Err(error) => {
+            tracing::warn!(cache_root = %settings.root.display(), "Bundle caching is unavailable: {error}");
+            return Ok((registry, Some(bundle_list)));
+        }
     };
 
     // A bundle that is already in the store may have no other copy: it is what
@@ -699,10 +750,13 @@ pub fn cache_for_command(
     let pruning = settings.clone().with_prune(settings.prune && !from_store);
 
     let printer = ProgressPrinter::new();
-    let cached = cache_published(bundle_list.clone(), &published, &store, &printer);
+    let (cached, leases) = cache_published(bundle_list.clone(), &published, &store, &printer)?;
     if cached == bundle_list {
+        for lease in leases {
+            hold(lease);
+        }
         prune_in_background(store, &pruning);
-        return (registry, Some(bundle_list));
+        return Ok((registry, Some(bundle_list)));
     }
 
     // Aliases and environment files resolve against bundle roots, so the
@@ -712,9 +766,12 @@ pub fn cache_for_command(
     prune_in_background(store, &pruning);
 
     if rebuilt.get(command_name).is_some() || env_override.is_some() {
-        (rebuilt, Some(cached))
+        for lease in leases {
+            hold(lease);
+        }
+        Ok((rebuilt, Some(cached)))
     } else {
-        (registry, Some(bundle_list))
+        Ok((registry, Some(bundle_list)))
     }
 }
 
@@ -734,7 +791,13 @@ pub struct StoreSummary {
 
 /// Open the store the settings describe if it exists, without creating it.
 pub fn existing_store(settings: &CacheSettings) -> Option<Store> {
-    Store::open_existing(&settings.root).ok().flatten()
+    match Store::open_existing(&settings.root) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(cache_root = %settings.root.display(), "Cannot inspect Bundle cache: {error}");
+            None
+        }
+    }
 }
 
 /// Filesystem types that live on another machine.
@@ -1149,7 +1212,7 @@ mod tests {
             ..settings(&[])
         };
         let (registry, cached) =
-            cache_for_command(registry, Some(bundles.clone()), "run", None, &settings);
+            cache_for_command(registry, Some(bundles.clone()), "run", None, &settings).unwrap();
         let cached = cached.expect("bundles");
         assert_eq!(cached[1].root, bundles[1].root);
         assert!(cached[2].root.starts_with(&settings.root));
@@ -1252,7 +1315,7 @@ mod tests {
         let mut registry = CommandRegistry::empty();
         registry.load_from_bundles(&infos);
         stack.save_snapshot(&settings.root).expect("snapshot");
-        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings).unwrap();
         let cached = cached.expect("cached bundles");
         assert!(cached[0].root.starts_with(&settings.root), "command cached");
         assert_eq!(
@@ -1313,7 +1376,7 @@ mod tests {
         let mut registry = CommandRegistry::empty();
         registry.load_from_bundles(&infos);
         stack.save_snapshot(&settings.root).expect("snapshot");
-        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings).unwrap();
         let cached = cached.expect("cached bundles");
         assert!(cached[1].root.starts_with(&settings.root));
 
@@ -1475,7 +1538,7 @@ mod tests {
         let mut registry = CommandRegistry::empty();
         registry.load_from_bundles(&infos);
         stack.save_snapshot(&settings.root).expect("snapshot");
-        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings);
+        let (_, cached) = cache_for_command(registry, Some(infos), "run", None, &settings).unwrap();
         let cached = cached.expect("cached bundles");
         assert_eq!(
             fs::canonicalize(&cached[2].root).unwrap(),
@@ -1563,7 +1626,7 @@ mod tests {
         };
 
         let (registry, cached) =
-            cache_for_command(registry, Some(bundles.clone()), "run", None, &settings);
+            cache_for_command(registry, Some(bundles.clone()), "run", None, &settings).unwrap();
 
         let cached = cached.expect("bundles are returned");
         for (original, now) in bundles[..3].iter().zip(&cached[..3]) {
@@ -1593,7 +1656,8 @@ mod tests {
             ..settings(&[("ENVOY_CACHE", "off")])
         };
 
-        let (_, cached) = cache_for_command(registry, Some(bundles.clone()), "run", None, &off);
+        let (_, cached) =
+            cache_for_command(registry, Some(bundles.clone()), "run", None, &off).unwrap();
 
         assert_eq!(cached, Some(bundles));
         assert!(
@@ -1614,7 +1678,8 @@ mod tests {
         };
 
         // From their source, the store is looked after as ever.
-        let (registry, cached) = cache_for_command(registry, Some(bundles), "run", None, &settings);
+        let (registry, cached) =
+            cache_for_command(registry, Some(bundles), "run", None, &settings).unwrap();
         assert!(
             last_prune(&settings).is_some(),
             "a run from the source cleans up at most once a day"
@@ -1624,7 +1689,8 @@ mod tests {
         // From the store itself, as when a stack starts without its share, the
         // copies there may be the only ones, so nothing is removed.
         let cached = cached.expect("bundles are returned");
-        let (_, again) = cache_for_command(registry, Some(cached.clone()), "run", None, &settings);
+        let (_, again) =
+            cache_for_command(registry, Some(cached.clone()), "run", None, &settings).unwrap();
 
         assert_eq!(again, Some(cached));
         assert!(
@@ -1655,7 +1721,8 @@ mod tests {
             ..settings(&[])
         };
 
-        let (_, unchanged) = cache_for_command(registry, Some(bundles.clone()), "dev", None, &on);
+        let (_, unchanged) =
+            cache_for_command(registry, Some(bundles.clone()), "dev", None, &on).unwrap();
 
         assert_eq!(unchanged, Some(bundles));
         assert!(
@@ -1681,7 +1748,8 @@ mod tests {
             &needed,
             &store,
             &envoy_store::Quiet,
-        );
+        )
+        .unwrap();
 
         assert_eq!(cached, vec![unsafe_version]);
         assert!(store.list().is_empty());
@@ -1696,7 +1764,8 @@ mod tests {
         let info = BundleInfo::new(checkout.clone(), "dev".to_string(), "gt".to_string());
         let needed = HashSet::from([checkout]);
 
-        let cached = cache_bundles(vec![info.clone()], &needed, &store, &envoy_store::Quiet);
+        let cached =
+            cache_bundles(vec![info.clone()], &needed, &store, &envoy_store::Quiet).unwrap();
 
         assert_eq!(cached, vec![info]);
         assert!(store.list().is_empty());
@@ -1765,7 +1834,7 @@ server:/export /home nfs4 rw 0 0
     }
 
     #[test]
-    fn mutable_dev_bundle_uses_live_metadata_even_after_republication() {
+    fn mutable_dev_bundle_refreshes_cached_metadata_after_republication() {
         let temp = tempdir().expect("tempdir is created");
         let dev = published(temp.path(), "gt", "tool", "dev");
         let commands = r#"{"run":{"environment":[],"alias":["tool"]}}"#;
@@ -1778,7 +1847,17 @@ server:/export /home nfs4 rw 0 0
         let cache = temp.path().join("store");
         let store = Store::open(&cache).unwrap();
         let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        fs::write(
+            dev.root.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"dev","published":"first"}"#,
+        )
+        .unwrap();
         drop(store.ensure(&key, &dev.root, &envoy_store::Quiet).unwrap());
+        fs::write(
+            dev.root.join(".bundle"),
+            r#"{"bndlid":"gt:tool","version":"dev","published":"second"}"#,
+        )
+        .unwrap();
         fs::write(
             dev.envoy_env().join("global_env.json"),
             r#"{"PROJECT":"new"}"#,
@@ -1793,20 +1872,96 @@ server:/export /home nfs4 rw 0 0
             ..settings(&[])
         };
         let (registry, bundles) =
-            cache_for_command(registry, Some(vec![info.clone()]), "run", None, &settings);
+            cache_for_command(registry, Some(vec![info.clone()]), "run", None, &settings).unwrap();
         let bundles = bundles.unwrap();
-        assert_eq!(bundles[0].root, dev.root);
+        assert!(bundles[0].root.starts_with(store.root()));
         let (env, _) =
             crate::runtime::prepare_env("run", &registry, Some(&bundles), false, None, None)
-                .expect("live dev environment");
+                .expect("refreshed dev environment");
         assert_eq!(env.get("PROJECT").map(String::as_str), Some("new"));
         let report = warm(std::slice::from_ref(&info), &store, &envoy_store::Quiet);
-        assert_eq!(report.not_cacheable[0].0, "gt:tool@dev");
+        assert_eq!(report.already_cached, 1);
         assert!(report.failed.is_empty());
-        assert!(matches!(
-            standing(&info, Some(&store)),
-            Standing::NotCacheable(_)
-        ));
+        assert!(matches!(standing(&info, Some(&store)), Standing::Cached));
+    }
+
+    #[test]
+    fn warm_reports_an_uncacheable_development_bundle_as_a_failure() {
+        let temp = tempdir().unwrap();
+        let dev = published(temp.path(), "gt", "tool", "dev");
+        let info = BundleInfo::new(dev.root, "tool".into(), "invalid namespace".into());
+        let store = Store::open(temp.path().join("store")).unwrap();
+
+        let report = warm(&[info], &store, &envoy_store::Quiet);
+
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.not_cacheable.is_empty());
+    }
+
+    #[test]
+    fn failed_multi_bundle_cache_releases_successful_development_leases() {
+        let temp = tempdir().unwrap();
+        let first = published(temp.path(), "gt", "tool", "dev");
+        let mut bad = published(temp.path(), "gt", "other", "dev");
+        bad.namespace = "invalid namespace".into();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let needed = HashSet::from([first.root.clone(), bad.root.clone()]);
+
+        assert!(cache_bundles(
+            vec![first.clone(), bad],
+            &needed,
+            &store,
+            &envoy_store::Quiet
+        )
+        .is_err());
+        fs::write(first.root.join("changed.txt"), "new").unwrap();
+        let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        let refreshed = store
+            .ensure_development(&key, &first.root, &envoy_store::Quiet, &|_| Ok(()))
+            .expect("an abandoned lease must not block a retry");
+        assert!(matches!(refreshed.outcome, Outcome::Filled { .. }));
+    }
+
+    #[test]
+    fn warm_releases_development_leases_when_it_finishes() {
+        let temp = tempdir().unwrap();
+        let dev = published(temp.path(), "gt", "tool", "dev");
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let report = warm(std::slice::from_ref(&dev), &store, &envoy_store::Quiet);
+        assert_eq!(report.filled.len(), 1);
+        fs::write(dev.root.join("changed.txt"), "new").unwrap();
+        let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        let refreshed = store
+            .ensure_development(&key, &dev.root, &envoy_store::Quiet, &|_| Ok(()))
+            .expect("warming must not keep an in-use lease");
+        assert!(matches!(refreshed.outcome, Outcome::Filled { .. }));
+    }
+
+    #[test]
+    fn cached_dev_bundle_still_requires_its_original_source() {
+        let temp = tempdir().unwrap();
+        let dev = published(temp.path(), "gt", "tool", "dev");
+        fs::write(
+            dev.envoy_env().join("commands.json"),
+            r#"{"run":{"environment":[],"alias":["tool"]}}"#,
+        )
+        .unwrap();
+        let info = BundleInfo::new(dev.root.clone(), "tool".into(), "gt".into());
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(std::slice::from_ref(&info));
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            ..settings(&[])
+        };
+        let (registry, cached) =
+            cache_for_command(registry, Some(vec![info]), "run", None, &settings).unwrap();
+        let cached = cached.unwrap();
+        assert!(cached[0].root.starts_with(&settings.root));
+        fs::rename(&dev.root, temp.path().join("unavailable")).unwrap();
+
+        let error = cache_for_command(registry, Some(cached), "run", None, &settings)
+            .expect_err("development source is mandatory");
+        assert!(error.to_string().contains("gt:tool@dev"), "{error}");
     }
 
     #[test]
@@ -1911,7 +2066,7 @@ server:/export /home nfs4 rw 0 0
         let needed: HashSet<PathBuf> = bundles.iter().map(|bundle| bundle.root.clone()).collect();
         let together = Rendezvous::new(3);
 
-        let cached = cache_bundles(bundles.clone(), &needed, &store, &together);
+        let cached = cache_bundles(bundles.clone(), &needed, &store, &together).unwrap();
 
         assert!(
             !together.gave_up.load(Ordering::SeqCst),
@@ -1938,7 +2093,8 @@ server:/export /home nfs4 rw 0 0
         // Gone between being found and being copied, as when a share drops.
         fs::remove_dir_all(&bundles[1].root).expect("a bundle is removed");
 
-        let cached = cache_published(bundles.clone(), &published, &store, &envoy_store::Quiet);
+        let (cached, _leases) =
+            cache_published(bundles.clone(), &published, &store, &envoy_store::Quiet).unwrap();
 
         assert_eq!(
             cached[1], bundles[1],
@@ -1970,7 +2126,8 @@ server:/export /home nfs4 rw 0 0
         });
         let cached = result
             .recv_timeout(Duration::from_secs(30))
-            .expect("a bundle listed twice must not leave a fill waiting on its own process");
+            .expect("a bundle listed twice must not leave a fill waiting on its own process")
+            .unwrap();
 
         assert_eq!(cached.len(), bundles.len());
         assert_eq!(cached[0].root, cached[1].root, "both are the one entry");

@@ -478,7 +478,21 @@ fn run_cli(cli: Cli, raw_argv: &[String]) -> i32 {
     // remember the stack so that it can start again without its share.
     remember_stack(stack.as_ref(), &cache, verbose);
     let (registry, bundles) =
-        cache_for_command(registry, bundles, command_name, cli.env.as_deref(), &cache);
+        match cache_for_command(registry, bundles, command_name, cli.env.as_deref(), &cache) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("Error: {}", display_envoy_error(&error));
+                return emission(if is_raw_path(command_name) {
+                    CommandKind::RawExecutable
+                } else {
+                    CommandKind::ManagedCommand
+                })
+                .with_stack(stack.as_ref())
+                .with_command_name(command_name)
+                .with_error_category(ErrorCategory::EnvironmentBuildFailure)
+                .emit_and_return(1);
+            }
+        };
 
     let options = ExecutionOptions {
         bundles: bundles.as_deref(),
