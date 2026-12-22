@@ -162,7 +162,7 @@ pub(crate) fn fingerprint(source: &Path) -> io::Result<Vec<u8>> {
     };
     let mut hash = Sha256::new();
     #[cfg(unix)]
-    hash.update(permissions(&fs::metadata(source)?).to_le_bytes());
+    hash.update((permissions(&fs::metadata(source)?) | 0o200).to_le_bytes());
     for directory in &plan.directories {
         hash.update(b"d");
         path(&mut hash, directory);

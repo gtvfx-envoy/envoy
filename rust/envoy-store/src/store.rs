@@ -276,13 +276,16 @@ impl Store {
                             path: destination,
                         });
                     }
+                    let needs_key = check_upgrade_bookkeeping(&version, &key)?;
                     if !check_upgrade_entry_state(&version)? {
                         return Err(io_error(&version)(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "entry has no readable state; inspect it before upgrading",
                         )));
                     }
-                    keys.push((version.clone(), key.clone()));
+                    if needs_key {
+                        keys.push((version.clone(), key.clone()));
+                    }
                     if destination != version {
                         moves.push((version, destination));
                     }
@@ -324,7 +327,7 @@ impl Store {
             Err(error) => return Err(io_error(&refusal_root)(error)),
         }
         for (path, key) in &keys {
-            state::write_key(path, key)?;
+            write_upgrade_key(path, key)?;
         }
         for (from, to) in &moves {
             fs::rename(from, to).map_err(io_error(from))?;
@@ -1017,6 +1020,16 @@ impl Store {
             }
             return Err(error);
         }
+        let retired = if let Some(retired) = retired {
+            Some(self.move_to_trash(&retired).map_err(|error| {
+                io_error(&retired)(io::Error::other(format!(
+                    "the replacement was published, but the previous copy could not be moved \
+                     to trash and remains here: {error}"
+                )))
+            })?)
+        } else {
+            None
+        };
         drop(_tree);
         if let Some(retired) = retired {
             delete(&retired);
@@ -1309,11 +1322,12 @@ impl Store {
                 .filter(|stored| same_cache_location(root, stored, &path_key))
                 .unwrap_or(path_key);
             let mut state = read_state(&version);
-            if fs::symlink_metadata(Self::group_marker(&version)).is_ok()
-                || state
-                    .as_ref()
-                    .is_some_and(|value| value.format <= STORE_FORMAT)
-                    && state::read_key(&version).as_ref() != Some(&key)
+            let newer = state
+                .as_ref()
+                .is_some_and(|value| value.format > STORE_FORMAT);
+            if !newer
+                && (fs::symlink_metadata(Self::group_marker(&version)).is_ok()
+                    || state.is_some() && state::read_key(&version).as_ref() != Some(&key))
             {
                 state = None;
             }
@@ -1481,6 +1495,72 @@ pub(crate) fn restore_retired(retired: &Path, entry: &Path) -> io::Result<()> {
         Ok(false) => fill::rename_with_retry(retired, entry),
         Err(error) => Err(io::Error::other(error.to_string())),
     }
+}
+
+fn check_upgrade_bookkeeping(entry: &Path, key: &EntryKey) -> Result<bool> {
+    let metadata_dir = state::state_dir(entry);
+    let directory = fs::symlink_metadata(&metadata_dir).map_err(io_error(&metadata_dir))?;
+    if !directory.file_type().is_dir() {
+        return Err(io_error(&metadata_dir)(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry bookkeeping is not a regular directory",
+        )));
+    }
+    let state_path = metadata_dir.join("state.json");
+    match fs::symlink_metadata(&state_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(io_error(&state_path)(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entry state is not a regular file",
+            )))
+        }
+        Err(error) => return Err(io_error(&state_path)(error)),
+    }
+    let key_path = metadata_dir.join("key.json");
+    match fs::symlink_metadata(&key_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(io_error(&key_path)(error)),
+        Ok(metadata) if metadata.file_type().is_file() => {
+            if state::read_key(entry).as_ref() == Some(key) {
+                Ok(false)
+            } else {
+                Err(StoreError::CachePathConflict {
+                    key: key.to_string(),
+                    path: key_path,
+                })
+            }
+        }
+        Ok(_) => Err(io_error(&key_path)(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry key is not a regular file",
+        ))),
+    }
+}
+
+fn write_upgrade_key(entry: &Path, key: &EntryKey) -> Result<()> {
+    if !check_upgrade_bookkeeping(entry, key)? {
+        return Ok(());
+    }
+    let metadata = state::state_dir(entry);
+    let destination = metadata.join("key.json");
+    let (temporary, mut file) = loop {
+        let path = metadata.join(format!(".key-upgrade-{}", unique_name()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&path)(error)),
+        }
+    };
+    let written = file.write_all(&state::key_bytes(key));
+    drop(file);
+    let result = written
+        .map_err(io_error(&temporary))
+        .and_then(|()| fs::hard_link(&temporary, &destination).map_err(io_error(&destination)));
+    if let Err(error) = fs::remove_file(&temporary) {
+        tracing::warn!(path = %temporary.display(), "Could not remove temporary upgrade key: {error}");
+    }
+    result
 }
 
 fn check_upgrade_entry_state(entry: &Path) -> Result<bool> {

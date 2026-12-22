@@ -444,6 +444,38 @@ fn stray_group_marker_cannot_make_clear_remove_a_leased_entrys_contents() {
     assert_eq!(read_tree(&path), original);
 }
 
+fn newer_entry_with_group_marker_is_not_removed(make_marker: impl FnOnce(&Path)) {
+    let fixture = fixture();
+    let key = key("1.0");
+    let entry = fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap();
+    let path = entry.path.clone();
+    drop(entry);
+    let state_path = path.join(".store").join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["format"] = serde_json::json!(STORE_FORMAT + 1);
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    make_marker(&path.join(".store").join("group"));
+
+    let entries = fixture.store.list();
+    assert_eq!(entries[0].state.as_ref().unwrap().format, STORE_FORMAT + 1);
+    assert!(fixture.store.clear().removed.is_empty());
+    assert!(path.exists());
+}
+
+#[test]
+fn newer_entry_with_group_directory_is_not_removed() {
+    newer_entry_with_group_marker_is_not_removed(|path| fs::create_dir(path).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn newer_entry_with_dangling_group_link_is_not_removed() {
+    newer_entry_with_group_marker_is_not_removed(|path| {
+        std::os::unix::fs::symlink("missing", path).unwrap();
+    });
+}
+
 #[test]
 fn interrupted_group_staging_does_not_block_a_later_fill() {
     let fixture = fixture();
@@ -964,6 +996,28 @@ fn development_refresh_preserves_directory_permissions_and_detects_changes() {
 
 #[cfg(unix)]
 #[test]
+fn read_only_source_root_remains_cacheable_and_removable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture();
+    let key = EntryKey::new("envoy", "ext:tool", "dev").unwrap();
+    write(&fixture.source.join(".bundle"), r#"{"version":"dev"}"#);
+    fs::set_permissions(&fixture.source, fs::Permissions::from_mode(0o555)).unwrap();
+    let entry = fixture
+        .store
+        .ensure_development(&key, &fixture.source, &Quiet, &|_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&entry.path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    drop(entry);
+    assert_eq!(fixture.store.clear().removed, vec![key]);
+    fs::set_permissions(&fixture.source, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn development_links_that_resolve_outside_the_bundle_are_refused() {
     use std::os::unix::fs::symlink;
 
@@ -1084,6 +1138,80 @@ fn v1_upgrade_refuses_newer_entry_formats_without_modifying_them() {
     assert!(!canonical.exists());
     assert_eq!(fs::read_to_string(state_path).unwrap(), state);
     assert_eq!(fs::read(key_path).unwrap(), key_before);
+}
+
+#[test]
+fn v1_upgrade_refuses_a_conflicting_recorded_key() {
+    let fixture = fixture();
+    let key = key("1.0");
+    let entry = fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap();
+    let legacy = entry.path.with_file_name("1.0");
+    drop(entry);
+    fs::rename(fixture.store.entry_path(&key), &legacy).unwrap();
+    crate::state::write_key(&legacy, &EntryKey::new("other", "tool", "1.0").unwrap()).unwrap();
+    let original = fs::read(legacy.join(".store").join("key.json")).unwrap();
+    fs::write(
+        fixture.store.root().join("store.json"),
+        r#"{"format":1,"created_by":"old"}"#,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        Store::upgrade(fixture.store.root(), true),
+        Err(StoreError::CachePathConflict { .. })
+    ));
+    assert_eq!(
+        fs::read(legacy.join(".store").join("key.json")).unwrap(),
+        original
+    );
+    assert_eq!(read_tree(&legacy), read_tree(&fixture.source));
+}
+
+#[cfg(unix)]
+#[test]
+fn v1_upgrade_refuses_symlinked_bookkeeping() {
+    use std::os::unix::fs::symlink;
+
+    for kind in ["directory", "key", "state"] {
+        let fixture = fixture();
+        let key = key("1.0");
+        let entry = fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap();
+        let path = entry.path.clone();
+        drop(entry);
+        let metadata = path.join(".store");
+        let outside = fixture._temp.path().join("outside");
+        if kind == "directory" {
+            fs::rename(&metadata, &outside).unwrap();
+            symlink(&outside, &metadata).unwrap();
+        } else {
+            fs::write(&outside, "preserve").unwrap();
+            let file = metadata.join(if kind == "key" {
+                "key.json"
+            } else {
+                "state.json"
+            });
+            fs::remove_file(&file).unwrap();
+            symlink(&outside, file).unwrap();
+        }
+        let before = if kind == "directory" {
+            fs::read(outside.join("key.json")).unwrap()
+        } else {
+            fs::read(&outside).unwrap()
+        };
+        fs::write(
+            fixture.store.root().join("store.json"),
+            r#"{"format":1,"created_by":"old"}"#,
+        )
+        .unwrap();
+
+        assert!(Store::upgrade(fixture.store.root(), true).is_err());
+        let after = if kind == "directory" {
+            fs::read(outside.join("key.json")).unwrap()
+        } else {
+            fs::read(&outside).unwrap()
+        };
+        assert_eq!(after, before);
+    }
 }
 
 #[cfg(unix)]
@@ -1761,6 +1889,7 @@ fn replacing_an_entry_does_not_hold_the_tree_lock_during_deletion() {
     let staging = fixture._temp.path().join("replacement");
     write(&staging.join("new.txt"), "new");
     let mut tree_was_available = false;
+    let mut retired = None;
     fixture
         .store
         .publish_with(&key, &staging, |path| {
@@ -1768,7 +1897,7 @@ fn replacing_an_entry_does_not_hold_the_tree_lock_during_deletion() {
                 crate::lock::LockFile::open(&fixture.store.root().join("locks").join(".tree.lock"))
                     .unwrap();
             tree_was_available = lock.try_exclusive().unwrap();
-            crate::fill::remove_tree(path);
+            retired = Some(path.to_path_buf());
         })
         .unwrap();
     assert!(
@@ -1779,6 +1908,11 @@ fn replacing_an_entry_does_not_hold_the_tree_lock_during_deletion() {
         fs::read_to_string(fixture.store.entry_path(&key).join("new.txt")).unwrap(),
         "new"
     );
+    let retired = retired.unwrap();
+    assert!(retired.starts_with(fixture.store.root().join(".trash")));
+    assert!(retired.exists());
+    fixture.store.clean_orphans_older_than(Duration::ZERO);
+    assert!(!retired.exists());
 }
 
 #[test]

@@ -852,6 +852,18 @@ pub fn cache_for_command_leased(
                 )));
             }
         }
+        let updated_needed = contributing_roots(&rebuilt, command_name, env_override, &cached);
+        if bundle_list.iter().zip(&cached).any(|(before, after)| {
+            !published.contains(&before.root)
+                && updated_needed.contains(&after.root)
+                && !after.is_metadata_only()
+                && (after.dev_source().is_some() || is_published_bundle(&after.root))
+        }) {
+            return Err(crate::error::EnvoyError::EnvironmentBuild(
+                "Development Bundle dependencies changed during caching; retry the command"
+                    .to_string(),
+            ));
+        }
     }
     if rebuilt.get(command_name).is_some() || env_override.is_some() {
         Ok(LeasedRegistry {
@@ -2120,6 +2132,45 @@ server:/export /home nfs4 rw 0 0
                 );
             }
         }
+    }
+
+    #[test]
+    fn development_dependency_changes_require_a_new_selection() {
+        let temp = tempdir().unwrap();
+        let first = published(temp.path(), "gt", "tool", "dev");
+        let commands = first.envoy_env().join("commands.json");
+        fs::write(&commands, r#"{"run":{"environment":[],"alias":["tool"]}}"#).unwrap();
+        let first = BundleInfo::new(first.root, "tool".into(), "gt".into());
+        let other = write_env(
+            &published(temp.path(), "gt", "other", "dev"),
+            "extra_env.json",
+            r#"{"EXTRA":"yes"}"#,
+        );
+        let mut registry = CommandRegistry::empty();
+        registry.load_from_bundles(&[first.clone(), other.clone()]);
+        let settings = CacheSettings {
+            root: temp.path().join("store"),
+            prune: false,
+            ..settings(&[])
+        };
+        let initial =
+            cache_for_command_leased(registry, Some(vec![first, other]), "run", None, &settings)
+                .unwrap();
+        let registry = initial.registry.clone();
+        let bundles = initial.bundles.clone();
+        drop(initial);
+        fs::write(
+            commands,
+            r#"{"run":{"environment":["extra_env.json"],"alias":["tool"]}}"#,
+        )
+        .unwrap();
+
+        let result = cache_for_command_leased(registry, bundles, "run", None, &settings);
+        let error = match result {
+            Ok(_) => panic!("a new dependency must trigger a retry"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("dependencies changed"));
     }
 
     #[test]

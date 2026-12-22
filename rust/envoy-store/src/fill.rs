@@ -159,6 +159,8 @@ pub(crate) fn apply_directory_permissions(
     staging: &Path,
     plan: &Plan,
 ) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let mut directories = plan.directories.clone();
     directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for relative in directories {
@@ -169,10 +171,12 @@ pub(crate) fn apply_directory_permissions(
             .permissions();
         fs::set_permissions(&target_dir, permissions).map_err(io_error(&target_dir))?;
     }
-    let permissions = fs::metadata(source)
+    let mode = fs::metadata(source)
         .map_err(io_error(source))?
-        .permissions();
-    fs::set_permissions(staging, permissions).map_err(io_error(staging))
+        .permissions()
+        .mode();
+    fs::set_permissions(staging, fs::Permissions::from_mode(mode | 0o200))
+        .map_err(io_error(staging))
 }
 
 #[cfg(not(unix))]

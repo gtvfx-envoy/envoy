@@ -87,13 +87,16 @@ struct StoredKey {
 
 pub(crate) fn write_key(entry: &Path, key: &EntryKey) -> Result<()> {
     let path = state_dir(entry).join(KEY_FILE);
+    fs::write(&path, key_bytes(key)).map_err(io_error(&path))
+}
+
+pub(crate) fn key_bytes(key: &EntryKey) -> Vec<u8> {
     let value = StoredKey {
         namespace: key.namespace().to_string(),
         name: key.name().to_string(),
         version: key.version().to_string(),
     };
-    let data = serde_json::to_vec(&value).expect("key serializes");
-    fs::write(&path, data).map_err(io_error(&path))
+    serde_json::to_vec(&value).expect("key serializes")
 }
 
 pub(crate) fn read_key(entry: &Path) -> Option<EntryKey> {

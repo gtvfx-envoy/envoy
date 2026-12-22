@@ -55,6 +55,8 @@ Bundle must use relative targets that stay within the Bundle; absolute links
 and links resolving outside it are refused rather than cached incorrectly.
 An unresolved target containing `..` is also refused because its eventual
 destination cannot be established safely.
+On Unix, cached directory permissions follow the source, except that Envoy
+adds owner write permission to the Bundle root so it can retire the entry.
 
 If publication of a refreshed copy fails, Envoy attempts to restore the
 previous copy. If restoration also fails, it reports the preserved copy's
@@ -107,7 +109,8 @@ upgraded in place before this version can use it:
 3. If both numeric aliases exist as separate directories, the upgrade refuses
    them without choosing between their contents. Resolve the duplicate
    deliberately and retry. Unrecognized entry paths are also left untouched
-   and reported so they can be inspected before retrying.
+   and reported so they can be inspected before retrying. The cache
+   filesystem must support hard links for atomic upgrade metadata.
 
 The confirmation is the operator's assurance: the format marker cannot stop an
 older process that already has the cache open. Older Envoy versions cannot use
