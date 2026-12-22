@@ -1859,6 +1859,43 @@ fn clear_reports_damaged_identity_separately_from_live_leases() {
 }
 
 #[test]
+fn clear_preserves_a_mismatched_key_even_when_state_is_damaged() {
+    let fixture = fixture();
+    let key = key("1.0");
+    let entry = fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap();
+    let path = entry.path.clone();
+    drop(entry);
+    fs::write(path.join(".store").join("state.json"), "invalid").unwrap();
+    crate::state::write_key(&path, &EntryKey::new("other", "tool", "1.0").unwrap()).unwrap();
+
+    let report = fixture.store.clear();
+    assert!(report.removed.is_empty());
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(read_tree(&path), read_tree(&fixture.source));
+}
+
+#[test]
+fn removal_rechecks_the_entry_format_after_listing() {
+    let fixture = fixture();
+    let key = key("1.0");
+    drop(fixture.store.ensure(&key, &fixture.source, &Quiet).unwrap());
+    let info = fixture.store.list().remove(0);
+    let state_path = info.path.join(".store").join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["format"] = serde_json::json!(STORE_FORMAT + 1);
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    assert!(matches!(
+        fixture
+            .store
+            .remove_entry_with(&info, |_| panic!("newer entry must not be deleted")),
+        Err(StoreError::UnsupportedFormat { .. })
+    ));
+    assert!(info.path.exists());
+}
+
+#[test]
 fn deleting_a_retired_entry_does_not_hold_the_tree_lock() {
     let fixture = fixture();
     let key = key("1.0");

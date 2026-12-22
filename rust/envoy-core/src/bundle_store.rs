@@ -255,8 +255,8 @@ pub fn cache_bundles(
 ) -> crate::error::Result<Vec<BundleInfo>> {
     let published = published_roots(&bundles, needed);
     let (bundles, leases) = cache_published(bundles, &published, store, observer)?;
-    for lease in leases {
-        hold(lease);
+    for cached_lease in leases {
+        hold(cached_lease.lease);
     }
     Ok(bundles)
 }
@@ -275,14 +275,21 @@ fn published_roots(bundles: &[BundleInfo], needed: &HashSet<PathBuf>) -> HashSet
         .collect()
 }
 
+struct CachedLease {
+    original: PathBuf,
+    cached: PathBuf,
+    lease: Lease,
+}
+
 fn cache_published(
     bundles: Vec<BundleInfo>,
     published: &HashSet<PathBuf>,
     store: &Store,
     observer: &dyn Observer,
-) -> crate::error::Result<(Vec<BundleInfo>, Vec<Lease>)> {
+) -> crate::error::Result<(Vec<BundleInfo>, Vec<CachedLease>)> {
     let results = in_parallel(bundles, PARALLEL_FILLS, |bundle| {
         if published.contains(&bundle.root) {
+            let original_root = bundle.root.clone();
             let offered = offer(bundle, store, observer);
             if offered.mutable {
                 if let Err(Stay::Failed(reason) | Stay::NotCacheable(reason)) = &offered.result {
@@ -292,19 +299,24 @@ fn cache_published(
                     )));
                 }
             }
-            Ok((offered.bundle, offered.lease))
+            Ok((offered.bundle, offered.lease, original_root))
         } else {
-            Ok((bundle, None))
+            let original_root = bundle.root.clone();
+            Ok((bundle, None, original_root))
         }
     });
     let mut bundles = Vec::with_capacity(results.len());
     let mut leases = Vec::new();
     for result in results {
-        let (bundle, lease) = result?;
-        bundles.push(bundle);
+        let (bundle, lease, original_root) = result?;
         if let Some(lease) = lease {
-            leases.push(lease);
+            leases.push(CachedLease {
+                original: original_root,
+                cached: bundle.root.clone(),
+                lease,
+            });
         }
+        bundles.push(bundle);
     }
     Ok((bundles, leases))
 }
@@ -390,6 +402,14 @@ fn warn(observer: &dyn Observer, bndlid: &str, message: String) {
     }
 }
 
+fn same_existing_path(first: &Path, second: &Path) -> bool {
+    first == second
+        || std::fs::canonicalize(first)
+            .ok()
+            .zip(std::fs::canonicalize(second).ok())
+            .is_some_and(|(first, second)| first == second)
+}
+
 fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered {
     let bndlid = bundle.bndlid();
 
@@ -420,8 +440,42 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
     };
     let label = key.to_string();
 
-    let development_source =
+    let mut development_source =
         mutable.then(|| bundle.dev_source().unwrap_or(&bundle.root).to_path_buf());
+    if let Some(source) = development_source.as_mut() {
+        let cached_path = store.entry_path(&key);
+        if same_existing_path(&bundle.root, &cached_path)
+            && same_existing_path(source, &bundle.root)
+        {
+            let Some(state) = store.lookup(&key) else {
+                return Offered {
+                    bundle,
+                    label,
+                    result: Err(Stay::Failed(
+                        "cached development Bundle has no readable source record".to_string(),
+                    )),
+                    lease: None,
+                    mutable,
+                };
+            };
+            *source = PathBuf::from(state.source);
+        }
+        let store_bundles = store.root().join("bundles");
+        let source_path = std::fs::canonicalize(&*source).unwrap_or_else(|_| source.clone());
+        let cache_path =
+            std::fs::canonicalize(&store_bundles).unwrap_or_else(|_| store_bundles.clone());
+        if source.as_os_str().is_empty() || source_path.starts_with(&cache_path) {
+            return Offered {
+                bundle,
+                label,
+                result: Err(Stay::Failed(
+                    "cached development Bundle has no separate source".to_string(),
+                )),
+                lease: None,
+                mutable,
+            };
+        }
+    }
     let ensured = if let Some(source) = &development_source {
         let source_identity = bundle.source_identity().to_string();
         store.ensure_development(&key, source, observer, &|source| {
@@ -659,12 +713,14 @@ pub fn cached_copy(
     version: &str,
 ) -> Option<BundleInfo> {
     let key = EntryKey::new(namespace, name, version).ok()?;
-    store.lookup(&key)?;
-    Some(BundleInfo::new(
-        store.entry_path(&key),
-        name.to_string(),
-        namespace.to_string(),
-    ))
+    let state = store.lookup(&key)?;
+    let path = store.entry_path(&key);
+    let bundle = BundleInfo::new(path.clone(), name.to_string(), namespace.to_string());
+    if version == BUNDLE_DEV {
+        Some(bundle.at_cached_root(path, Some(PathBuf::from(state.source))))
+    } else {
+        Some(bundle)
+    }
 }
 
 /// Load the registry for a caller that is about to run `command`, with the
@@ -834,7 +890,7 @@ pub fn cache_for_command_leased(
         return Ok(LeasedRegistry {
             registry,
             bundles: Some(bundle_list),
-            leases,
+            leases: leases.into_iter().map(|entry| entry.lease).collect(),
         });
     }
 
@@ -869,13 +925,27 @@ pub fn cache_for_command_leased(
         Ok(LeasedRegistry {
             registry: rebuilt,
             bundles: Some(cached),
-            leases,
+            leases: leases.into_iter().map(|entry| entry.lease).collect(),
         })
     } else {
+        let leases = leases
+            .into_iter()
+            .filter_map(|entry| {
+                let keep = entry.original == entry.cached
+                    || match (
+                        std::fs::canonicalize(entry.original),
+                        std::fs::canonicalize(entry.cached),
+                    ) {
+                        (Ok(original), Ok(cached)) => original == cached,
+                        _ => true,
+                    };
+                keep.then_some(entry.lease)
+            })
+            .collect();
         Ok(LeasedRegistry {
             registry,
             bundles: Some(bundle_list),
-            leases: Vec::new(),
+            leases,
         })
     }
 }
@@ -2174,6 +2244,49 @@ server:/export /home nfs4 rw 0 0
     }
 
     #[test]
+    fn standalone_registry_fallback_keeps_leases_for_original_cached_roots() {
+        let temp = tempdir().unwrap();
+        let first = write_env(
+            &published(temp.path(), "gt", "first", "1.0"),
+            "global_env.json",
+            "{}",
+        );
+        let second = write_env(
+            &published(temp.path(), "gt", "second", "1.0"),
+            "global_env.json",
+            "{}",
+        );
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let key = EntryKey::new("gt", "first", "1.0").unwrap();
+        let entry = store
+            .ensure(&key, &first.root, &envoy_store::Quiet)
+            .unwrap();
+        let cached = first.at_root(entry.path.clone());
+        drop(entry);
+        let command_file = temp.path().join("commands.json");
+        fs::write(
+            &command_file,
+            r#"{"run":{"environment":[],"alias":["tool"]}}"#,
+        )
+        .unwrap();
+        let mut registry = CommandRegistry::new(Some(&command_file)).unwrap();
+        registry.load_from_bundles(&[cached.clone(), second.clone()]);
+        let settings = CacheSettings {
+            root: store.root().to_path_buf(),
+            prune: false,
+            ..settings(&[])
+        };
+        let leased =
+            cache_for_command_leased(registry, Some(vec![cached, second]), "run", None, &settings)
+                .unwrap();
+        assert!(leased.registry.get("run").is_some());
+
+        assert!(store.clear().in_use.contains(&key));
+        drop(leased);
+        assert!(store.clear().removed.contains(&key));
+    }
+
+    #[test]
     fn failed_multi_bundle_cache_releases_successful_development_leases() {
         let temp = tempdir().unwrap();
         let first = published(temp.path(), "gt", "tool", "dev");
@@ -2237,6 +2350,29 @@ server:/export /home nfs4 rw 0 0
         let error = cache_for_command(registry, Some(cached), "run", None, &settings)
             .expect_err("development source is mandatory");
         assert!(error.to_string().contains("gt:tool@dev"), "{error}");
+    }
+
+    #[test]
+    fn rediscovered_development_cache_requires_the_recorded_source() {
+        let temp = tempdir().unwrap();
+        let source = published(temp.path(), "gt", "tool", "dev");
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        let entry = store
+            .ensure_development(&key, &source.root, &envoy_store::Quiet, &|_| Ok(()))
+            .unwrap();
+        let cached_path = entry.path.clone();
+        drop(entry);
+        let from_scan = BundleInfo::new(cached_path.clone(), "tool".into(), "gt".into());
+        let from_lookup = cached_copy(&store, "gt", "tool", "dev").unwrap();
+        fs::rename(&source.root, temp.path().join("unavailable")).unwrap();
+
+        for info in [from_scan, from_lookup] {
+            let needed = HashSet::from([info.root.clone()]);
+            let error = cache_bundles(vec![info], &needed, &store, &envoy_store::Quiet)
+                .expect_err("the cached tree cannot stand in for its missing source");
+            assert!(error.to_string().contains("gt:tool@dev"), "{error}");
+        }
     }
 
     #[test]

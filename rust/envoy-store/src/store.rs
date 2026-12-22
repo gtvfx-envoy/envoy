@@ -1445,8 +1445,20 @@ impl Store {
                 path: info.path.clone(),
             });
         }
-        if read_state(&info.path).is_some_and(|state| state.format <= STORE_FORMAT)
-            && state::read_key(&info.path).as_ref() != Some(&info.key)
+        let state = read_state(&info.path);
+        if let Some(state) = state.as_ref().filter(|state| state.format > STORE_FORMAT) {
+            return Err(StoreError::UnsupportedFormat {
+                path: info.path.clone(),
+                found: state.format,
+                supported: STORE_FORMAT,
+            });
+        }
+        let stored_key = state::read_key(&info.path);
+        if stored_key.as_ref().is_some_and(|key| key != &info.key)
+            || (state
+                .as_ref()
+                .is_some_and(|state| state.format <= STORE_FORMAT)
+                && stored_key.is_none())
         {
             return Err(StoreError::CachePathConflict {
                 key: info.key.to_string(),
