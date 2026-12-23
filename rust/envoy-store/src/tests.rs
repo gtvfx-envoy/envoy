@@ -2937,6 +2937,69 @@ fn symbolic_links_are_recreated_as_links() {
     assert_eq!(fs::read_link(&link).unwrap(), Path::new("one.py"));
 }
 
+#[cfg(windows)]
+fn symlink_or_skip(make: impl FnOnce() -> std::io::Result<()>) {
+    match make() {
+        Ok(()) => {}
+        // Creating links usually needs elevation or developer mode.
+        Err(error) if matches!(error.raw_os_error(), Some(5) | Some(1314)) => {
+            eprintln!("skipping: this account may not create symlinks: {error}");
+        }
+        Err(error) => panic!("symlink creation failed: {error}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_bundle_containing_symlinks_is_cached_completely() {
+    // Windows plans a copy by following links and counting their targets,
+    // and the copy materializes them as regular files. Guard that the
+    // measurement of the staged copy agrees with the plan, so the fill is
+    // not judged incomplete.
+    let fixture = fixture();
+    let mut links_created = false;
+    symlink_or_skip(|| {
+        std::os::windows::fs::symlink_file(
+            fixture.source.join("lib/a/one.py"),
+            fixture.source.join("lib/a/link.py"),
+        )?;
+        std::os::windows::fs::symlink_dir(
+            fixture.source.join("lib/a/b"),
+            fixture.source.join("lib/a/balias"),
+        )?;
+        links_created = true;
+        Ok(())
+    });
+    if !links_created {
+        return;
+    }
+    let key = key("1.0.0");
+
+    let ensured = fixture
+        .store
+        .ensure(&key, &fixture.source, &Quiet)
+        .expect("a bundle containing symlinks is cached");
+
+    // The links were followed and copied as their targets.
+    assert_eq!(
+        fs::read_to_string(ensured.path.join("lib/a/link.py")).expect("link copied"),
+        "one"
+    );
+    assert_eq!(
+        fs::read_to_string(ensured.path.join("lib/a/balias/two.py")).expect("target copied"),
+        "two two"
+    );
+
+    // The recorded state matches what the entry holds.
+    let verdicts = fixture.store.verify();
+    assert_eq!(verdicts.len(), 1);
+    assert!(
+        matches!(verdicts[0].health, Health::Intact),
+        "{:?}",
+        verdicts[0]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn file_permissions_survive_the_copy() {
