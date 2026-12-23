@@ -2,7 +2,7 @@
 
 Published bundles usually live on a network share. Reading a Python install or a Qt distribution over the network makes every start slow, and stops working when the share is unreachable. Envoy copies the bundles a command uses to local disk the first time it needs them, then runs from that copy. It also remembers the stack that ran, so that [a stack can start again when the share cannot be reached](#when-the-share-is-unreachable).
 
-Your own checkouts are never cached: a bundle without a `.bundle` marker always runs from where it is. Published Bundles with version `dev` are also never cached because they can be replaced in place. A run that needs only such bundles copies nothing.
+Your own checkouts are never cached: a bundle without a `.bundle` marker always runs from where it is. Published Bundles with version `dev` are mutable and are checked against their source before use.
 
 ## What happens on the first run
 
@@ -20,8 +20,8 @@ The progress line is rewritten in place on a terminal and gone when the copies f
 
 - Only the bundles the command needs are copied. Without compiled Stack metadata, these are the bundle that defines the command, every bundle's `global_env.json`, and the bundles that supply an environment file the command loads. Listing or inspecting commands (`--list`, `--info`, `--which`, `--trace`, `--diagnose`) reads bundle metadata from the share and copies nothing.
 - A copy is built in a staging directory next to the cache and moved into place only when it is complete. Interrupting envoy (Ctrl+C, a crash, a lost connection) never leaves a partial bundle behind.
-- Later runs find the copy straight away, with no scan and no checksum of the share.
-- If envoy cannot cache a bundle, it prints one warning and runs that bundle from the share. A caching problem never stops a command.
+- Later runs of immutable published versions find the copy with no scan or checksum of the share.
+- If envoy cannot cache an immutable bundle, it prints one warning and runs that bundle from the share. A mutable `dev` Bundle that cannot be refreshed fails instead.
 
 Two envoys that want the same missing bundle at once take turns: one copies it, the other waits and then reuses it.
 
@@ -46,11 +46,21 @@ Bundle overrides use the ordinary live metadata path.
 Development publishes with version `dev` are mutable. A Stack containing one
 must be published with `engit publish stack --no-compile`; its Bundle metadata
 is read from the source each time. Older sidecars containing `dev` metadata are
-ignored. A `dev` Bundle cannot run offline unless its source is reachable.
+ignored. A `dev` Bundle requires its source to be reachable, even when it has
+been cached. Envoy checks the source contents and refreshes the copy when
+they change. If an earlier command is still using the old copy, the refresh
+fails; stop that command and try again. With caching disabled, the Bundle
+runs directly from its source. On Linux and macOS, symbolic links in a `dev`
+Bundle must use relative targets that stay within the Bundle; absolute links
+and links resolving outside it are refused rather than cached incorrectly.
+An unresolved target containing `..` is also refused because its eventual
+destination cannot be established safely.
+On Unix, cached directory permissions follow the source, except that Envoy
+adds owner write permission to the Bundle root so it can retire the entry.
 
-Existing published IDs with additional colon-separated components are
-preserved in compiled metadata. The current Bundle cache cannot store those
-IDs, so their Bundles continue to run from their source locations.
+If publication of a refreshed copy fails, Envoy attempts to restore the
+previous copy. If restoration also fails, it reports the preserved copy's
+location under `.recovery`; inspect it before removing or restoring it.
 
 The sidecar matches the exact Stack file and the published Bundle identities
 and versions resolved on the machine. It assumes published Bundle versions
@@ -71,12 +81,46 @@ By default the cache is `~/.envoy/cache` (`%USERPROFILE%\.envoy\cache` on Window
 
 ```text
 ~/.envoy/cache/
-  bundles/<namespace>/<name>/<version>/   one bundle, ready to run
+  bundles/<ID segments>/<version>/        one bundle, ready to run
   bundles/app/envoy/<version>/            a version of envoy itself, copied by the launcher
   snapshots/stacks/                       the stacks that have run here, for working offline
 ```
 
-The version is exactly the one in the bundle's `.bundle` marker, so `v0.7.0` and `0.7.0` are different entries. The [launcher](launcher.md) keeps the envoy versions it runs in the same place, as the `app:envoy` entries that `en cache list` shows, and they are cleaned up the same way.
+Each colon-separated ID segment is a directory: `envoy:ext:python` at
+`3.11.9` is stored under `bundles/envoy/ext/python/v3.11.9`. Numeric versions
+with or without the initial `v` identify the same entry. If an ID segment
+would occupy an existing version directory, or vice versa, the second entry
+is refused without changing the first. Immutable Bundles that cannot be cached
+run from their source. The `ID@version` notation shown by cache commands is
+a display label, not a new Bundle ID input syntax.
+
+The [launcher](launcher.md) keeps the envoy versions it runs in the same place, as the `app:envoy` entries that `en cache list` shows, and they are cleaned up the same way.
+
+### Upgrading an existing cache
+
+The hierarchical layout uses cache format 2. A format 1 cache must be
+upgraded in place before this version can use it:
+
+1. Stop **all** older Envoy processes using the cache, including launchers
+   and applications with embedded Envoy. Ensure they remain stopped during
+   the upgrade.
+2. With the new Envoy executable, run `envoy cache upgrade --confirm-quiescent`.
+   Use `--cache-root PATH` before `cache` if the cache is not at the configured root.
+3. If both numeric aliases exist as separate directories, the upgrade refuses
+   them without choosing between their contents. Resolve the duplicate
+   deliberately and retry. Unrecognized entry paths are also left untouched
+   and reported so they can be inspected before retrying. The cache
+   filesystem must support hard links for atomic upgrade metadata.
+
+The confirmation is the operator's assurance: the format marker cannot stop an
+older process that already has the cache open. Older Envoy versions cannot use
+the upgraded store and may run from source instead. The launcher may need the
+network source to start the new executable before the upgrade.
+
+If `store.json` is missing or invalid, Envoy cannot safely infer the cache
+format. Stop all Envoy processes using it and restore the marker from a
+matching backup, or move the entire cache directory aside and start a fresh
+cache. Inspect the old contents before removing them; do not invent a marker.
 
 Keep the cache on a local disk. If the directory is on a network location (a UNC path on Windows, an NFS or SMB mount on Linux), `envoy cache status` and `envoy --diagnose` warn about it: a cache there saves little, since every read still crosses the network, and file locks, which keep two envoys from copying the same bundle at once, are not reliable on some network filesystems. A home directory mounted over NFS is the usual cause; point `ENVOY_CACHE_ROOT` at a local disk instead.
 
@@ -159,7 +203,7 @@ en cache prune --dry-run      # what the cleanup below would remove
 en cache clear                # remove everything that is not in use
 ```
 
-`verify` compares each entry with what was recorded when it was copied: no file missing or added, and the sizes add up. It does not read file contents. A damaged entry is fixed by deleting its directory (or `en cache clear`); envoy copies it again the next time it is needed.
+`verify` compares each entry with what was recorded when it was copied: no file missing or added, and the sizes add up. It does not read file contents. Envoy preserves a directory whose identity cannot be verified rather than replacing it. `en cache clear` reports entries it cannot safely remove separately from those in use; inspect them before removing them manually. Envoy copies a removed bundle again the next time it is needed.
 
 These commands work on the cache directory alone, so they are fast and need no stack.
 

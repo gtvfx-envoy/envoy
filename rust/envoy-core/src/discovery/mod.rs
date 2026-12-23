@@ -28,6 +28,7 @@ use crate::discovery::scan::discover_bundles_for_root;
 use crate::error::Result;
 
 const BUNDLE_ROOTS_VAR: &str = "ENVOY_BNDL_ROOTS";
+const BUNDLE_DISCOVERY_DEPTH: usize = usize::MAX;
 
 /// Version sentinel for a bundle that lives directly in a git checkout.
 pub const BUNDLE_CHECKOUT: &str = "checkout";
@@ -80,19 +81,19 @@ pub fn discover_bundles_from_roots(root_dirs: &[String]) -> Vec<BundleInfo> {
         .map(|root_str| resolve_input_path(Path::new(root_str)))
         .collect::<Vec<_>>();
 
-    if let Some(cached) = load_cached_discovery_results(&roots, 5) {
+    if let Some(cached) = load_cached_discovery_results(&roots, BUNDLE_DISCOVERY_DEPTH) {
         return cached;
     }
 
     let bundles = roots
         .par_iter()
-        .map(|root| discover_bundles_for_root(root, 5))
+        .map(|root| discover_bundles_for_root(root, BUNDLE_DISCOVERY_DEPTH))
         .collect::<Vec<_>>()
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
 
-    store_cached_discovery_results(&roots, &bundles, 5);
+    store_cached_discovery_results(&roots, &bundles, BUNDLE_DISCOVERY_DEPTH);
     bundles
 }
 

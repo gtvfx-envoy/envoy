@@ -236,6 +236,7 @@ Published bundles are copied to a local [cache](../caching.md) the first time a 
 | `envoy cache prune [--dry-run]` | Remove entries unused for the idle period (`ENVOY_CACHE_MAX_IDLE_DAYS`, default 30 days), and the least recently used beyond `ENVOY_CACHE_MAX_SIZE` if set. Never removes an entry a running envoy is using |
 | `envoy cache clear [--dry-run]` | Remove every entry that is not in use. Envoy copies again what it needs next time |
 | `envoy cache warm [COMMAND]` | Same as `envoy --noop [COMMAND]` |
+| `envoy cache upgrade --confirm-quiescent` | Upgrade a format 1 cache in place after stopping all older processes; see [upgrading an existing cache](../caching.md#upgrading-an-existing-cache) |
 
 ```powershell
 en cache status

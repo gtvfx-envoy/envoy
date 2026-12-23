@@ -25,6 +25,7 @@
 //! ```
 
 mod coordinate;
+mod dev_fingerprint;
 mod error;
 mod fill;
 mod key;

@@ -49,7 +49,7 @@ impl Refusal {
 pub(crate) fn read(path: &Path) -> Option<Refusal> {
     let text = fs::read_to_string(path).ok()?;
     let refusal: Refusal = serde_json::from_str(&text).ok()?;
-    (refusal.format == STORE_FORMAT).then_some(refusal)
+    ((1..=STORE_FORMAT).contains(&refusal.format)).then_some(refusal)
 }
 
 pub(crate) fn write(path: &Path, refusal: &Refusal) -> io::Result<()> {
@@ -106,18 +106,28 @@ pub(crate) fn write_new(path: &Path, refusal: &Refusal) -> Recorded {
 /// A record is touched whenever it is used, so one that is still needed never
 /// ages out.
 pub(crate) fn forget_idle(directory: &Path, now: SystemTime, max_idle: Duration) {
-    let Ok(records) = fs::read_dir(directory) else {
-        return;
-    };
-    for record in records.flatten() {
-        let idle = record
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= max_idle);
-        if idle {
-            let _ = fs::remove_file(record.path());
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(records) = fs::read_dir(directory) else {
+            continue;
+        };
+        for record in records.flatten() {
+            let Ok(kind) = record.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(record.path());
+            } else if kind.is_file() {
+                let idle = record
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= max_idle);
+                if idle {
+                    let _ = fs::remove_file(record.path());
+                }
+            }
         }
     }
 }

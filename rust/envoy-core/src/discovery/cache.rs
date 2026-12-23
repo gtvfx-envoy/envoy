@@ -48,6 +48,8 @@ pub(crate) struct CachedBundleInfo {
     root: PathBuf,
     name: String,
     namespace: String,
+    #[serde(default)]
+    source_identity: Option<String>,
 }
 
 pub fn load_cached_discovery_results(
@@ -82,7 +84,13 @@ pub fn load_cached_discovery_results(
         cache_entry
             .bundles
             .into_iter()
-            .map(|cached| BundleInfo::new(cached.root, cached.name, cached.namespace))
+            .map(|cached| {
+                let identity = cached
+                    .source_identity
+                    .unwrap_or_else(|| format!("{}:{}", cached.namespace, cached.name));
+                BundleInfo::new(cached.root, cached.name, cached.namespace)
+                    .with_source_identity(identity)
+            })
             .collect(),
     )
 }
@@ -120,6 +128,7 @@ pub fn store_cached_discovery_results(
                     root: bundle.root.clone(),
                     name: bundle.name.clone(),
                     namespace: bundle.namespace.clone(),
+                    source_identity: Some(bundle.source_identity().to_string()),
                 })
                 .collect(),
         },

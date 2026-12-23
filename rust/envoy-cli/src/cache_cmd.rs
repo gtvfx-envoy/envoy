@@ -8,13 +8,15 @@ use std::time::SystemTime;
 use envoy_core::bundle_store::{
     existing_store, format_bytes, last_prune, missing_published_snapshot_bundles, on_network,
     open_store, summarize, warm, warm_command, CacheSettings, Health, LongPaths, PathCap,
-    ProgressPrinter, PrunePolicy, WarmReport,
+    ProgressPrinter, PrunePolicy, Store, WarmReport,
 };
 use envoy_core::commands::CommandRegistry;
 use envoy_core::discovery::BundleInfo;
 
 /// The actions `envoy cache` understands.
-const ACTIONS: [&str; 6] = ["status", "list", "verify", "prune", "warm", "clear"];
+const ACTIONS: [&str; 7] = [
+    "status", "list", "verify", "prune", "warm", "clear", "upgrade",
+];
 
 /// The cache action that `command` and `args` ask for, if they ask for one.
 ///
@@ -30,6 +32,26 @@ pub(crate) fn action<'a>(command: Option<&str>, args: &'a [String]) -> Option<&'
 
 /// Run a cache action that needs no stack: everything but `warm`.
 pub(crate) fn run_action(action: &str, options: &[String], settings: &CacheSettings) -> i32 {
+    if action == "upgrade" {
+        if options != ["--confirm-quiescent"] {
+            eprintln!("Error: stop all older Envoy processes, then run 'envoy cache upgrade --confirm-quiescent'");
+            return 1;
+        }
+        return match Store::upgrade(&settings.root, true) {
+            Ok(moved) => {
+                println!("Upgraded cache; normalized {moved} version directories.");
+                0
+            }
+            Err(error) => {
+                eprintln!("Error upgrading cache: {error}");
+                1
+            }
+        };
+    }
+    if let Err(error) = Store::open_existing(&settings.root) {
+        eprintln!("Error opening cache: {error}");
+        return 1;
+    }
     let takes_dry_run = matches!(action, "prune" | "clear");
     let dry_run = match options {
         [] => false,
@@ -194,8 +216,8 @@ fn verify(settings: &CacheSettings) -> i32 {
         return 0;
     }
     eprintln!(
-        "{damaged} damaged. Delete a damaged entry's directory, or run 'envoy cache clear', \
-and envoy copies it again the next time it is needed."
+        "{damaged} damaged. Inspect the entries before removing them; 'envoy cache clear' \
+preserves entries it cannot identify safely."
     );
     1
 }
@@ -210,9 +232,9 @@ fn prune(settings: &CacheSettings, policy: PrunePolicy, dry_run: bool) -> i32 {
     };
 
     let report = store.prune(&PrunePolicy { dry_run, ..policy });
-    if report.removed.is_empty() {
+    if report.removed.is_empty() && report.in_use.is_empty() && report.failed.is_empty() {
         println!("Nothing to remove.");
-    } else {
+    } else if !report.removed.is_empty() {
         println!(
             "{} {} {} ({}):",
             if dry_run { "Would remove" } else { "Removed" },
@@ -229,6 +251,13 @@ fn prune(settings: &CacheSettings, policy: PrunePolicy, dry_run: bool) -> i32 {
         for key in &report.in_use {
             println!("  {key}");
         }
+    }
+    if !report.failed.is_empty() {
+        eprintln!("Could not safely remove:");
+        for (key, reason) in &report.failed {
+            eprintln!("  {key}: {reason}");
+        }
+        return 1;
     }
     0
 }

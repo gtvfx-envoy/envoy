@@ -5,8 +5,8 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use envoy_core::bundle_store::{
-    cache_for_command, existing_store, format_bytes, on_network, parse_switch, standing, summarize,
-    CacheSettings, LongPaths, PathCap, Standing,
+    cache_for_command_leased, existing_store, format_bytes, on_network, parse_switch, standing,
+    summarize, CacheSettings, LongPaths, PathCap, Standing,
 };
 use envoy_core::commands::{find_commands_file, CommandDefinition, CommandRegistry};
 use envoy_core::discovery::{get_bundles, BundleInfo};
@@ -477,11 +477,26 @@ fn run_cli(cli: Cli, raw_argv: &[String]) -> i32 {
     // run needs its bundles on local disk, so cache the ones it uses now, and
     // remember the stack so that it can start again without its share.
     remember_stack(stack.as_ref(), &cache, verbose);
-    let (registry, bundles) =
-        cache_for_command(registry, bundles, command_name, cli.env.as_deref(), &cache);
+    let leased =
+        match cache_for_command_leased(registry, bundles, command_name, cli.env.as_deref(), &cache)
+        {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("Error: {}", display_envoy_error(&error));
+                return emission(if is_raw_path(command_name) {
+                    CommandKind::RawExecutable
+                } else {
+                    CommandKind::ManagedCommand
+                })
+                .with_stack(stack.as_ref())
+                .with_command_name(command_name)
+                .with_error_category(ErrorCategory::EnvironmentBuildFailure)
+                .emit_and_return(1);
+            }
+        };
 
     let options = ExecutionOptions {
-        bundles: bundles.as_deref(),
+        bundles: leased.bundles.as_deref(),
         verbose,
         inherit_env: cli.inherit_env,
         env_allowlist: env_allowlist.as_deref(),
@@ -494,10 +509,10 @@ fn run_cli(cli: Cli, raw_argv: &[String]) -> i32 {
     };
 
     if cli.shell {
-        return run_shell(&registry, command_name, options);
+        return run_shell(&leased.registry, command_name, options);
     }
 
-    run_command(&registry, command_name, &cli.args, options)
+    run_command(&leased.registry, command_name, &cli.args, options)
 }
 
 /// The caching settings for this run: the environment and user config, then

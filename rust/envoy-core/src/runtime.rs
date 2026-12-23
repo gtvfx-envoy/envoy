@@ -241,9 +241,7 @@ pub fn resolve_cached_bundles(
 
     for bundle in bundles {
         // Never substitute a developer's own checkout for a cached copy.
-        if !is_published_bundle(&bundle.root)
-            || Bundle::from_info(bundle.clone()).version() == BUNDLE_DEV
-        {
+        if !is_published_bundle(&bundle.root) || bundle.current_cache_version() == BUNDLE_DEV {
             resolved_bundles.push(bundle);
             continue;
         }
@@ -1417,6 +1415,31 @@ even when a matching cache entry exists"
 
         let resolved = resolve_cached_bundles(vec![dev.clone()], Some(&mut cache), None);
         assert_eq!(resolved[0].root, dev.root);
+    }
+
+    #[test]
+    fn resolve_cached_bundles_rechecks_a_republished_development_version() {
+        let temp = tempdir().unwrap();
+        let bundle = create_published_bundle(
+            temp.path(),
+            "gt",
+            "maya",
+            "1.0.0",
+            &json!({"tool": {"environment": []}}),
+        );
+        let mut cache = BundleCache::new(temp.path().join("cache")).unwrap();
+        let old = temp.path().join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("marker.txt"), "old").unwrap();
+        cache.store(&bundle.bndlid(), "1.0.0", &old).unwrap();
+        fs::write(
+            bundle.root.join(".bundle"),
+            r#"{"bndlid":"gt:maya","version":"dev"}"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_cached_bundles(vec![bundle.clone()], Some(&mut cache), None);
+        assert_eq!(resolved[0].root, bundle.root);
     }
 
     #[test]

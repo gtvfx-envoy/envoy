@@ -30,7 +30,7 @@ use crate::exceptions::{
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use envoy_core::bundle_store::load_registry_for_run;
+use envoy_core::bundle_store::load_registry_for_run_leased;
 use envoy_core::commands::CommandDefinition;
 use envoy_core::environment::EnvironmentManager;
 use envoy_core::executor::ProcessExecutor;
@@ -787,19 +787,19 @@ fn build_cached_environment(
         });
     }
 
-    let (registry, bundles) =
-        load_registry_for_run(bundle_roots, commands_file, command, env_override)
-            .map_err(envoy_error_to_pyerr)?;
+    let leased = load_registry_for_run_leased(bundle_roots, commands_file, command, env_override)
+        .map_err(envoy_error_to_pyerr)?;
     let (env, command_definition) = prepare_env(
         command,
-        &registry,
-        bundles.as_deref(),
+        &leased.registry,
+        leased.bundles.as_deref(),
         inherit_env,
         allowlist,
         env_override,
     )
     .map_err(envoy_error_to_pyerr)?;
 
+    leased.retain_leases();
     Ok(CachedEnvironment {
         env,
         command_definition,

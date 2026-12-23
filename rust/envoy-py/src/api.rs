@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::exceptions::envoy_error_to_pyerr;
 use envoy_core::bundle_cache::{BundleCache as CoreBundleCache, BundleCacheError};
-use envoy_core::bundle_store::load_registry_for_run;
+use envoy_core::bundle_store::load_registry_for_run_leased;
 use envoy_core::discovery::{
     discover_bundles_auto as core_discover_bundles_auto, get_bundles as core_get_bundles,
     load_bundles_from_stack as core_load_bundles_from_stack, Bundle as CoreBundle,
@@ -544,7 +544,7 @@ fn get_environment(
     let commands_file = resolve_optional_path(commands_file)?;
     // The environment is for running, so the bundles it needs come from the
     // local store, as they do for `envoy COMMAND`.
-    let (registry, bundles) = load_registry_for_run(
+    let leased = load_registry_for_run_leased(
         bundle_roots.as_deref(),
         commands_file.as_deref(),
         command,
@@ -553,14 +553,15 @@ fn get_environment(
     .map_err(envoy_error_to_pyerr)?;
     let (env, _) = prepare_env(
         command,
-        &registry,
-        bundles.as_deref(),
+        &leased.registry,
+        leased.bundles.as_deref(),
         inherit_env,
         allowlist.as_deref(),
         None,
     )
     .map_err(envoy_error_to_pyerr)?;
 
+    leased.retain_leases();
     Ok(env)
 }
 

@@ -33,13 +33,25 @@ pub fn resolve_bndlid(bndlid: &str) -> Result<PathBuf> {
 
     let roots = split_root_dirs(&roots_str);
 
-    for root in &roots {
-        let candidate = super::util::resolve_input_path(&root.join(&namespace).join(&name));
-        if candidate.is_dir() && candidate.join(super::BUNDLE_ENV_DIR).is_dir() {
-            return Ok(candidate);
+    let candidates: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            super::util::resolve_input_path(
+                &root
+                    .join(&namespace)
+                    .join(PathBuf::from_iter(name.split(':'))),
+            )
+        })
+        .collect();
+    for candidate in &candidates {
+        if candidate.is_dir()
+            && candidate.join(super::BUNDLE_ENV_DIR).is_dir()
+            && (!super::is_published_bundle(candidate)
+                || super::bundle_identity(candidate).bndlid() == bndlid)
+        {
+            return Ok(candidate.clone());
         }
     }
-
     let root_strings = roots
         .iter()
         .map(|root| root.display().to_string())
@@ -75,7 +87,7 @@ pub fn bndlid_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
 
     REGEX.get_or_init(|| {
-        Regex::new(r"^([A-Za-z][A-Za-z0-9_]{1,19}):([A-Za-z][A-Za-z0-9_-]*)$")
+        Regex::new(r"^([A-Za-z][A-Za-z0-9_]{1,19}):([A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)$")
             .expect("bundle-id regex must compile")
     })
 }
