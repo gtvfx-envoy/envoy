@@ -753,6 +753,52 @@ mod tests {
     }
 
     #[test]
+    fn storing_discovery_results_prunes_entries_the_current_depth_cannot_use() {
+        with_env_lock(|| {
+            let temp = tempdir().unwrap();
+            let root_dirs = vec![temp.path().join("bundles").to_string_lossy().to_string()];
+            create_published_bundle(
+                Path::new(&root_dirs[0]),
+                "tool",
+                json!({"bndlid": "gt:tool", "version": "v1"}),
+                &[],
+                None,
+            );
+            let _cache_root = set_discovery_cache_root(temp.path());
+            let _enabled = EnvVarGuard::set(DISCOVERY_CACHE_DISABLE_VAR, None);
+
+            // An entry an earlier Envoy wrote with a different scan depth. It
+            // is expired, so the current Envoy can never serve it.
+            let resolved = vec![crate::discovery::util::resolve_input_path(Path::new(
+                &root_dirs[0],
+            ))];
+            let stale_key = discovery_cache_key(&resolved, 5);
+            let mut manifest = load_discovery_cache_manifest();
+            manifest.entries.insert(
+                stale_key.clone(),
+                crate::discovery::cache::DiscoveryCacheEntry {
+                    created_at: current_timestamp().saturating_sub(60),
+                    roots: Vec::new(),
+                    bundles: Vec::new(),
+                },
+            );
+            save_discovery_cache_manifest(&manifest);
+            assert!(load_discovery_cache_manifest().entries.contains_key(&stale_key));
+
+            // The next store refreshes the current entry and drops the stale one.
+            let found = discover_bundles_from_roots(&root_dirs);
+            assert_eq!(found.len(), 1);
+            let manifest = load_discovery_cache_manifest();
+            assert!(
+                !manifest.entries.contains_key(&stale_key),
+                "the stale entry must not outlive its usefulness"
+            );
+            assert!(cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH)
+                .is_some());
+        });
+    }
+
+    #[test]
     fn bundle_supports_path_specs_bndlid_specs_and_namespace_overrides() {
         with_env_lock(|| {
             let temp = tempdir().expect("failed to create temp dir");

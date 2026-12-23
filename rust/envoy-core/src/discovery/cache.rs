@@ -117,6 +117,14 @@ pub fn store_cached_discovery_results(
         return;
     };
     let mut manifest = load_discovery_cache_manifest();
+    // An entry older than the maximum age can never be served, so dropping
+    // them here keeps the manifest bounded. It also clears entries keyed by
+    // scan depths or root sets an earlier Envoy used, which the current one
+    // can never look up again.
+    let now = current_timestamp();
+    manifest.entries.retain(|_, entry| {
+        now.saturating_sub(entry.created_at) <= DISCOVERY_CACHE_MAX_AGE.as_secs()
+    });
     manifest.entries.insert(
         discovery_cache_key(root_dirs, max_depth),
         DiscoveryCacheEntry {
