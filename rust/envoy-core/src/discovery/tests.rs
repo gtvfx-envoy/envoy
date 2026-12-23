@@ -783,7 +783,9 @@ mod tests {
                 },
             );
             save_discovery_cache_manifest(&manifest);
-            assert!(load_discovery_cache_manifest().entries.contains_key(&stale_key));
+            assert!(load_discovery_cache_manifest()
+                .entries
+                .contains_key(&stale_key));
 
             // The next store refreshes the current entry and drops the stale one.
             let found = discover_bundles_from_roots(&root_dirs);
@@ -793,8 +795,9 @@ mod tests {
                 !manifest.entries.contains_key(&stale_key),
                 "the stale entry must not outlive its usefulness"
             );
-            assert!(cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH)
-                .is_some());
+            assert!(
+                cache_entry_created_at(&root_dirs, super::super::BUNDLE_DISCOVERY_DEPTH).is_some()
+            );
         });
     }
 
