@@ -50,6 +50,7 @@ type SourceValidator<'a> = dyn Fn(&Path) -> io::Result<()> + 'a;
 struct Development<'a> {
     fingerprint: &'a [u8],
     validate: &'a SourceValidator<'a>,
+    source_identity: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -691,7 +692,7 @@ impl Store {
         source: &Path,
         observer: &dyn Observer,
     ) -> Result<Ensured> {
-        self.ensure_internal(key, source, observer, None)
+        self.ensure_internal(key, source, observer, None, None)
     }
 
     /// Cache a mutable development Bundle, requiring its source on every run.
@@ -702,7 +703,31 @@ impl Store {
         observer: &dyn Observer,
         validate_source: &SourceValidator<'_>,
     ) -> Result<Ensured> {
-        self.ensure_internal(key, source, observer, Some(validate_source))
+        self.ensure_internal(key, source, observer, Some(validate_source), None)
+    }
+
+    /// Cache a development Bundle and persist its physical source identity.
+    pub fn ensure_development_identified(
+        &self,
+        key: &EntryKey,
+        source: &Path,
+        observer: &dyn Observer,
+        source_identity: &str,
+        validate_source: &SourceValidator<'_>,
+    ) -> Result<Ensured> {
+        self.ensure_internal(
+            key,
+            source,
+            observer,
+            Some(validate_source),
+            Some(source_identity),
+        )
+    }
+
+    /// Return the recorded physical source identity of a usable development entry.
+    pub fn development_source_identity(&self, key: &EntryKey) -> Option<String> {
+        self.lookup(key)?;
+        state::read_dev_source_identity(&self.entry_path(key))
     }
 
     fn ensure_internal(
@@ -711,6 +736,7 @@ impl Store {
         source: &Path,
         observer: &dyn Observer,
         validate_source: Option<&SourceValidator<'_>>,
+        source_identity: Option<&str>,
     ) -> Result<Ensured> {
         let _turn = self.coordinator.take_turn(key);
         let lock = self.lock_for(key)?;
@@ -748,6 +774,7 @@ impl Store {
                 |(fingerprint, validate)| Development {
                     fingerprint,
                     validate,
+                    source_identity,
                 },
             );
             // Reading needs only a shared lock, so many envoys can run from
@@ -763,9 +790,14 @@ impl Store {
                 check_entry_identity(&entry, key)?;
                 (self.lookup(key), path_is_occupied(&entry)?)
             };
-            let current = cached.as_ref().is_some_and(|_| {
+            let current = cached.as_ref().is_some_and(|cached_state| {
                 source_fingerprint.as_ref().is_none_or(|fingerprint| {
-                    state::read_dev_fingerprint(&self.entry_path(key)).as_ref() == Some(fingerprint)
+                    let entry = self.entry_path(key);
+                    state::read_dev_fingerprint(&entry).as_ref() == Some(fingerprint)
+                        && source_identity.is_none_or(|identity| {
+                            state::read_dev_source_identity(&entry).as_deref() == Some(identity)
+                                && Path::new(&cached_state.source) == source
+                        })
                 })
             });
             if let (Some(state), true) = (cached.as_ref(), current) {
@@ -916,6 +948,9 @@ impl Store {
         state::write_key(staging, key)?;
         if let Some(development) = development {
             state::write_dev_fingerprint(staging, development.fingerprint)?;
+            if let Some(identity) = development.source_identity {
+                state::write_dev_source_identity(staging, identity)?;
+            }
         }
         fill::apply_directory_permissions(source, staging, plan)?;
         if let Some(development) = development {

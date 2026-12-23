@@ -18,6 +18,7 @@ pub(crate) const STATE_DIR: &str = ".store";
 const STATE_FILE: &str = "state.json";
 const KEY_FILE: &str = "key.json";
 const DEV_FINGERPRINT_FILE: &str = "dev-fingerprint";
+const DEV_SOURCE_IDENTITY_FILE: &str = "dev-source-identity";
 const LAST_USED_FILE: &str = "last-used";
 const KEEP_FILE: &str = "keep";
 
@@ -112,6 +113,17 @@ pub(crate) fn write_dev_fingerprint(entry: &Path, fingerprint: &[u8]) -> Result<
 
 pub(crate) fn read_dev_fingerprint(entry: &Path) -> Option<Vec<u8>> {
     fs::read(state_dir(entry).join(DEV_FINGERPRINT_FILE)).ok()
+}
+
+pub(crate) fn write_dev_source_identity(entry: &Path, identity: &str) -> Result<()> {
+    let path = state_dir(entry).join(DEV_SOURCE_IDENTITY_FILE);
+    fs::write(&path, identity).map_err(io_error(&path))
+}
+
+pub(crate) fn read_dev_source_identity(entry: &Path) -> Option<String> {
+    fs::read_to_string(state_dir(entry).join(DEV_SOURCE_IDENTITY_FILE))
+        .ok()
+        .filter(|value| !value.is_empty())
 }
 
 /// Return `true` when this envoy can run from the entry as it is.

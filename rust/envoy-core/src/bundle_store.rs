@@ -440,13 +440,12 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
     };
     let label = key.to_string();
 
+    let mut source_identity = bundle.source_identity().to_string();
     let mut development_source =
         mutable.then(|| bundle.dev_source().unwrap_or(&bundle.root).to_path_buf());
     if let Some(source) = development_source.as_mut() {
         let cached_path = store.entry_path(&key);
-        if same_existing_path(&bundle.root, &cached_path)
-            && same_existing_path(source, &bundle.root)
-        {
+        if same_existing_path(&bundle.root, &cached_path) {
             let Some(state) = store.lookup(&key) else {
                 return Offered {
                     bundle,
@@ -458,6 +457,18 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                     mutable,
                 };
             };
+            let Some(identity) = store.development_source_identity(&key) else {
+                return Offered {
+                    bundle,
+                    label,
+                    result: Err(Stay::Failed(
+                        "cached development Bundle has no recorded source identity".to_string(),
+                    )),
+                    lease: None,
+                    mutable,
+                };
+            };
+            source_identity = identity;
             *source = PathBuf::from(state.source);
         }
         let store_bundles = store.root().join("bundles");
@@ -477,8 +488,7 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
         }
     }
     let ensured = if let Some(source) = &development_source {
-        let source_identity = bundle.source_identity().to_string();
-        store.ensure_development(&key, source, observer, &|source| {
+        store.ensure_development_identified(&key, source, observer, &source_identity, &|source| {
             let current = Bundle::new(source, None)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             if current.bndlid() != source_identity || current.version() != BUNDLE_DEV {
@@ -497,7 +507,9 @@ fn offer(bundle: BundleInfo, store: &Store, observer: &dyn Observer) -> Offered 
                 observer.cached(&key, bytes, elapsed);
             }
             Offered {
-                bundle: bundle.at_cached_root(ensured.path, development_source),
+                bundle: bundle
+                    .at_cached_root(ensured.path, development_source)
+                    .with_source_identity(source_identity),
                 label,
                 result: Ok(ensured.outcome),
                 lease: Some(ensured.lease),
@@ -717,7 +729,12 @@ pub fn cached_copy(
     let path = store.entry_path(&key);
     let bundle = BundleInfo::new(path.clone(), name.to_string(), namespace.to_string());
     if version == BUNDLE_DEV {
-        Some(bundle.at_cached_root(path, Some(PathBuf::from(state.source))))
+        let identity = store.development_source_identity(&key)?;
+        Some(
+            bundle
+                .at_cached_root(path, Some(PathBuf::from(state.source)))
+                .with_source_identity(identity),
+        )
     } else {
         Some(bundle)
     }
@@ -2359,7 +2376,13 @@ server:/export /home nfs4 rw 0 0
         let store = Store::open(temp.path().join("store")).unwrap();
         let key = EntryKey::new("gt", "tool", "dev").unwrap();
         let entry = store
-            .ensure_development(&key, &source.root, &envoy_store::Quiet, &|_| Ok(()))
+            .ensure_development_identified(
+                &key,
+                &source.root,
+                &envoy_store::Quiet,
+                "gt:tool",
+                &|_| Ok(()),
+            )
             .unwrap();
         let cached_path = entry.path.clone();
         drop(entry);
@@ -2373,6 +2396,83 @@ server:/export /home nfs4 rw 0 0
                 .expect_err("the cached tree cannot stand in for its missing source");
             assert!(error.to_string().contains("gt:tool@dev"), "{error}");
         }
+    }
+
+    #[test]
+    fn cached_version_only_development_bundle_retains_source_identity() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("gt").join("tool");
+        fs::create_dir_all(root.join(".envoy")).unwrap();
+        fs::write(root.join(".bundle"), r#"{"version":"dev"}"#).unwrap();
+        let source = BundleInfo::new(root.clone(), "tool".into(), "gt".into());
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let selected = HashSet::from([root.clone()]);
+        let (cached, leases) =
+            cache_published(vec![source], &selected, &store, &envoy_store::Quiet).unwrap();
+        let cached_path = cached[0].root.clone();
+        drop(leases);
+        let discovered = BundleInfo::new(cached_path.clone(), "tool".into(), "gt".into());
+        let found = cached_copy(&store, "gt", "tool", "dev").unwrap();
+
+        for bundle in [discovered, found] {
+            let selected = HashSet::from([bundle.root.clone()]);
+            let (cached, leases) =
+                cache_published(vec![bundle], &selected, &store, &envoy_store::Quiet)
+                    .expect("version-only source retains its physical identity");
+            assert_eq!(cached[0].source_identity(), "gt:tool");
+            drop(leases);
+        }
+        fs::rename(&root, temp.path().join("missing")).unwrap();
+        let bundle = BundleInfo::new(cached_path, "tool".into(), "gt".into());
+        let selected = HashSet::from([bundle.root.clone()]);
+        assert!(cache_published(vec![bundle], &selected, &store, &envoy_store::Quiet).is_err());
+    }
+
+    #[test]
+    fn cached_development_without_source_identity_is_not_reused() {
+        let temp = tempdir().unwrap();
+        let source = published(temp.path(), "gt", "tool", "dev");
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let selected = HashSet::from([source.root.clone()]);
+        let (cached, leases) =
+            cache_published(vec![source], &selected, &store, &envoy_store::Quiet).unwrap();
+        let path = cached[0].root.clone();
+        drop(leases);
+        fs::remove_file(path.join(".store").join("dev-source-identity")).unwrap();
+
+        assert!(cached_copy(&store, "gt", "tool", "dev").is_none());
+        let discovered = BundleInfo::new(path.clone(), "tool".into(), "gt".into());
+        let selected = HashSet::from([path]);
+        let error = match cache_published(vec![discovered], &selected, &store, &envoy_store::Quiet)
+        {
+            Err(error) => error,
+            Ok(_) => panic!("missing provenance must fail safely"),
+        };
+        assert!(error.to_string().contains("no recorded source identity"));
+    }
+
+    #[test]
+    fn development_source_relocation_updates_recorded_provenance() {
+        let temp = tempdir().unwrap();
+        let first = published(&temp.path().join("first"), "gt", "tool", "dev");
+        let second = published(&temp.path().join("second"), "gt", "tool", "dev");
+        let store = Store::open(temp.path().join("store")).unwrap();
+        for source in [&first, &second] {
+            let selected = HashSet::from([source.root.clone()]);
+            let (_, leases) =
+                cache_published(vec![source.clone()], &selected, &store, &envoy_store::Quiet)
+                    .unwrap();
+            drop(leases);
+        }
+        let key = EntryKey::new("gt", "tool", "dev").unwrap();
+        assert_eq!(
+            PathBuf::from(store.lookup(&key).unwrap().source),
+            second.root
+        );
+        assert_eq!(
+            store.development_source_identity(&key).as_deref(),
+            Some("gt:tool")
+        );
     }
 
     #[test]
